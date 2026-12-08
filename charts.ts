@@ -277,16 +277,19 @@ function hour24Chart(hours, metric){
     '</div><div class="hour-plot"><div class="hour-grid">'+grid+
     '</div><div class="hour-bars">'+bars+'</div></div></div>';
 }
-function ranking(models){
+function ranking(models, metric){
   if (!models.length) return "";
-  var top = models.slice(0, 8);
-  var max = Math.max.apply(null, top.map(function(m){return Number(m.input)||0;}).concat([1]));
+  var cost = metric === "cost";
+  var key = cost ? "cost" : "input";
+  var top = models.slice().sort(function(a,b){ return (Number(b[key])||0) - (Number(a[key])||0); }).slice(0, 8);
+  var max = Math.max.apply(null, top.map(function(m){return Number(m[key])||0;}).concat([1]));
   return '<div class="usage-ranking">' + top.map(function(m){
-    var w = Math.max(3, Math.round((Number(m.input)||0)/max*100));
+    var w = Math.max(3, Math.round((Number(m[key])||0)/max*100));
+    var val = cost ? (m.cost == null ? "未配价目" : money(m.cost)) : short(m.input);
     var name = m.provider + "|" + (m.label || m.modelId);
     return '<div class="rank"><span class="rank-name" title="'+esc(name)+'">'+esc(name)+'</span>'+
       '<div class="rank-track"><div class="rank-fill" style="width:'+w+'%"></div></div>'+
-      '<span class="rank-value">'+n(m.rounds)+' 次 · '+short(m.input)+'</span></div>';
+      '<span class="rank-value">'+n(m.rounds)+' 次 · '+val+'</span></div>';
   }).join("") + "</div>";
 }
 var PALETTE = ["#5b7cfa","#8f88e8","#4fb3a3","#e0a04a","#d4727c","#6aa6d8","#9c8f5e","#7d7f8c"];
@@ -301,11 +304,12 @@ var state = {
   metric: "input",
   cardDays: pickDays(query.cd, 7),
   chartDays: pickDays(query.ch, 7, [7, 30]),
-  rankDays: pickDays(query.rd, 7)
+  rankDays: pickDays(query.rd, 7),
+  rankMetric: query.rm === "cost" ? "cost" : "input"
 };
 function syncUrl(){
   try {
-    history.replaceState(null, "", "?cd=" + state.cardDays + "&ch=" + state.chartDays + "&rd=" + state.rankDays);
+    history.replaceState(null, "", "?cd=" + state.cardDays + "&ch=" + state.chartDays + "&rd=" + state.rankDays + "&rm=" + state.rankMetric);
   } catch(e) { /* iframe 或 file 下可能不让改地址，无所谓 */ }
 }
 var cache = {}, ready = {}, renderSeq = 0;
@@ -359,6 +363,12 @@ function rangeTabs(kind, cur, opts){
     return '<button data-' + kind + '="' + o[0] + '" class="' + on + '">' + o[1] + '</button>';
   }).join("") + '</span>';
 }
+function rankMetricTabs(cur){
+  var isCost = cur === "cost";
+  return '<span class="metric-tabs">' +
+    '<button data-rankmetric="input" class="' + (isCost ? "" : "on") + '">按 token</button>' +
+    '<button data-rankmetric="cost" class="' + (isCost ? "on" : "") + '">按金额</button></span>';
+}
 function failNote(what, res){
   var days = what === "rank" ? state.rankDays : state.chartDays;
   var name = RANGE_NAME[days] || (days + " 天");
@@ -401,8 +411,8 @@ function render(){
         : "输入是每轮重发的上下文，钱基本花在这里。") + '</p></div>' +
       '<div class="panel"><div class="panel-head"><h2>模型排名</h2>' +
       rangeTabs("rankdays", state.rankDays, [[1,"今日"],[7,"近7日"],[30,"近30日"]]) +
-      '<span class="badge">按输入 token</span></div>' +
-      ((rd && rd.ok) ? ranking(rd.summary.byModelTotal || rd.summary.byModel || []) : failNote("rank", rd)) + '</div>';
+      rankMetricTabs(state.rankMetric) + '</div>' +
+      ((rd && rd.ok) ? ranking(rd.summary.byModelTotal || rd.summary.byModel || [], state.rankMetric) : failNote("rank", rd)) + '</div>';
     bind();
   });
 }
@@ -420,6 +430,9 @@ function bind(){
   });
   [].forEach.call(box.querySelectorAll("[data-chartdays]"), function(b){
     b.onclick = function(){ state.chartDays = Number(b.getAttribute("data-chartdays")); syncUrl(); markOn(box.querySelectorAll("[data-chartdays]"), b); render(); };
+  });
+  [].forEach.call(box.querySelectorAll("[data-rankmetric]"), function(b){
+    b.onclick = function(){ state.rankMetric = b.getAttribute("data-rankmetric"); syncUrl(); markOn(box.querySelectorAll("[data-rankmetric]"), b); render(); };
   });
   [].forEach.call(box.querySelectorAll("[data-rankdays]"), function(b){
     b.onclick = function(){ state.rankDays = Number(b.getAttribute("data-rankdays")); syncUrl(); markOn(box.querySelectorAll("[data-rankdays]"), b); render(); };
