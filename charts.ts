@@ -282,9 +282,10 @@ function ranking(models, metric){
   var cost = metric === "cost";
   var key = cost ? "cost" : "input";
   var top = models.slice().sort(function(a,b){ return (Number(b[key])||0) - (Number(a[key])||0); }).slice(0, 8);
-  var max = Math.max.apply(null, top.map(function(m){return Number(m[key])||0;}).concat([1]));
+  var max = Math.max.apply(null, top.map(function(m){return Number(m[key])||0;}));
   return '<div class="usage-ranking">' + top.map(function(m){
-    var w = Math.max(3, Math.round((Number(m[key])||0)/max*100));
+    var v = Number(m[key])||0;
+    var w = (max > 0 && v > 0) ? Math.max(2, Math.round(v/max*100)) : 0;
     var val = cost ? (m.cost == null ? "未配价目" : money(m.cost)) : short(m.input);
     var name = m.provider + "|" + (m.label || m.modelId);
     return '<div class="rank"><span class="rank-name" title="'+esc(name)+'">'+esc(name)+'</span>'+
