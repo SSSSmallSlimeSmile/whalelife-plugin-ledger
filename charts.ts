@@ -290,16 +290,17 @@ function ranking(models){
   }).join("") + "</div>";
 }
 var PALETTE = ["#5b7cfa","#8f88e8","#4fb3a3","#e0a04a","#d4727c","#6aa6d8","#9c8f5e","#7d7f8c"];
-function pickDays(v, fallback){
+function pickDays(v, fallback, allowed){
   var n2 = Number(v);
-  return (n2 === 1 || n2 === 7 || n2 === 30) ? n2 : fallback;
+  var ok = allowed || [1, 7, 30];
+  return ok.indexOf(n2) >= 0 ? n2 : fallback;
 }
 var query = {};
 try { new URLSearchParams(location.search).forEach(function(v, k){ query[k] = v; }); } catch(e) {}
 var state = {
   metric: "input",
   cardDays: pickDays(query.cd, 7),
-  chartDays: pickDays(query.ch, 7),
+  chartDays: pickDays(query.ch, 7, [7, 30]),
   rankDays: pickDays(query.rd, 7)
 };
 function syncUrl(){
@@ -312,10 +313,20 @@ function load(days){
   var key = String(days);
   if (!cache[key]) {
     ready[key] = false;
-    cache[key] = fetch("/plugins/ledger/days?days=" + encodeURIComponent(key), {cache:"no-store"})
+    var ctl = window.AbortController ? new AbortController() : null;
+    var timer = ctl ? setTimeout(function(){ ctl.abort(); }, 60000) : null;
+    cache[key] = fetch("/plugins/ledger/days?days=" + encodeURIComponent(key), {cache:"no-store", signal: ctl ? ctl.signal : undefined})
       .then(function(r){ return r.json(); })
-      .catch(function(e){ return { ok:false, error:String(e) }; })
-      .then(function(j){ ready[key] = true; return j; });
+      .catch(function(e){
+        var msg = (e && e.name === "AbortError") ? "超过 60 秒没回来" : String(e);
+        return { ok:false, error: msg };
+      })
+      .then(function(j){
+        if (timer) clearTimeout(timer);
+        ready[key] = true;
+        if (!j || !j.ok) delete cache[key];   // 失败不缓存，下次 render 会重试
+        return j;
+      });
   }
   return cache[key];
 }
@@ -364,7 +375,13 @@ function render(){
     if (seq !== renderSeq) return;
     var cd = pair[0], ch = pair[1], rd = pair[2];
     if (!cd || !cd.ok) {
-      box.innerHTML = '<p class="sub">读不到数据：' + esc((cd && cd.error) || "未知错误") + '</p>';
+      clearBusy();
+      box.innerHTML =
+        '<div class="toolbar"><span class="toolbar-label">统计范围</span>' +
+        rangeTabs("carddays", state.cardDays, [[1,"今日"],[7,"近7日"],[30,"近30日"]]) +
+        '<span class="toolbar-hint">卡片跟着它变；下面两张图各有自己的切换</span></div>' +
+        '<p class="sub">读不到数据：' + esc((cd && cd.error) || "未知错误") + '（点上面的范围可以重试）</p>';
+      bind();
       return;
     }
     clearBusy();
