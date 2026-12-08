@@ -307,7 +307,7 @@ function syncUrl(){
     history.replaceState(null, "", "?cd=" + state.cardDays + "&ch=" + state.chartDays + "&rd=" + state.rankDays);
   } catch(e) { /* iframe 或 file 下可能不让改地址，无所谓 */ }
 }
-var cache = {}, ready = {};
+var cache = {}, ready = {}, renderSeq = 0;
 function load(days){
   var key = String(days);
   if (!cache[key]) {
@@ -348,20 +348,25 @@ function rangeTabs(kind, cur, opts){
     return '<button data-' + kind + '="' + o[0] + '" class="' + on + '">' + o[1] + '</button>';
   }).join("") + '</span>';
 }
+function failNote(what, res){
+  var days = what === "rank" ? state.rankDays : state.chartDays;
+  var name = RANGE_NAME[days] || (days + " 天");
+  return '<p class="sub">' + esc(name + "这张没取到：" + ((res && res.error) || "未知错误")) + '</p>';
+}
 function render(){
+  var seq = ++renderSeq;
   var metric = state.metric;
   var isCost = metric === "cost";
   var need = [state.cardDays, state.chartDays, state.rankDays];
   var waiting = need.filter(function(d){ return !ready[String(d)]; });
   if (waiting.length) noteBusy(waiting); else clearBusy();
   Promise.all([load(state.cardDays), load(state.chartDays), load(state.rankDays)]).then(function(pair){
+    if (seq !== renderSeq) return;
     var cd = pair[0], ch = pair[1], rd = pair[2];
     if (!cd || !cd.ok) {
       box.innerHTML = '<p class="sub">读不到数据：' + esc((cd && cd.error) || "未知错误") + '</p>';
       return;
     }
-    if (!ch || !ch.ok) ch = cd;
-    if (!rd || !rd.ok) rd = cd;
     clearBusy();
     box.innerHTML =
       '<div class="toolbar"><span class="toolbar-label">统计范围</span>' +
@@ -373,14 +378,14 @@ function render(){
       '<p class="sub">今天的 0 点到 24 点，每小时一格（还没到的小时留空）；一根柱子里按模型分段堆叠。</p></div>' +
       '<div class="panel"><div class="panel-head"><h2>每日' + (isCost ? "参考金额" : "输入 token") + '</h2>' +
       rangeTabs("chartdays", state.chartDays, [[7,"近7日"],[30,"近30日"]]) +
-      '<span class="badge">按天 · 分模型</span></div>' + dayChart((ch.summary && ch.summary.byDay) || [], metric) +
+      '<span class="badge">按天 · 分模型</span></div>' + ((ch && ch.ok) ? dayChart((ch.summary && ch.summary.byDay) || [], metric) : failNote("chart", ch)) +
       '<p class="sub">' + (isCost
         ? "按价目表重算的参考值，不是账单；没配价目的模型不计。"
         : "输入是每轮重发的上下文，钱基本花在这里。") + '</p></div>' +
       '<div class="panel"><div class="panel-head"><h2>模型排名</h2>' +
       rangeTabs("rankdays", state.rankDays, [[1,"今日"],[7,"近7日"],[30,"近30日"]]) +
       '<span class="badge">按输入 token</span></div>' +
-      ranking(rd.summary.byModelTotal || rd.summary.byModel || []) + '</div>';
+      ((rd && rd.ok) ? ranking(rd.summary.byModelTotal || rd.summary.byModel || []) : failNote("rank", rd)) + '</div>';
     bind();
   });
 }
