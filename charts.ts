@@ -175,11 +175,12 @@ function cards(s){
     ["请求", n(s.rounds) + " 次", "日志里落盘的每一次"],
     ["输入 token", short(s.input), "每轮重发的上下文"],
     ["输出 token", short(s.output), "模型写出来的部分"],
-    ["缓存命中", rate + "%", "命中部分按零头计价"],
+    ["缓存命中", rate + "%", "全部模型按 token 量合并算", "缓存命中 = 所有模型、所有请求的 cached tokens 之和 ÷ 输入 tokens 之和。按 token 量加权，不是各模型命中率的平均。"],
     ["参考金额", money(s.cost), "按你填的价目重算"]
   ];
   return '<div class="stats-grid">' + list.map(function(c){
-    return '<div class="card"><small>' + c[0] + '</small><div class="val">' + esc(c[1]) +
+    var tip = c[3] ? ' title="' + esc(c[3]) + '"' : '';
+    return '<div class="card"' + tip + '><small>' + c[0] + '</small><div class="val">' + esc(c[1]) +
       '</div><div class="foot">' + esc(c[2]) + '</div></div>';
   }).join("") + '</div>';
 }
