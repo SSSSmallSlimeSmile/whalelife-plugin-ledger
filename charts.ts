@@ -56,8 +56,15 @@ h2{font-size:14px;margin:0}
 .hour-tip-row b{margin-left:auto;font-weight:600}
 .hour-tip-row i{width:8px;height:8px;border-radius:2px;display:inline-block}
 .hour-tip-row.empty{opacity:.5}
-.usage-ranking{display:flex;flex-direction:column;gap:9px}
-.rank{display:grid;grid-template-columns:minmax(120px,240px) 1fr auto;gap:10px;align-items:center;font-size:12.5px}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:12.5px;font-variant-numeric:tabular-nums}
+th,td{text-align:right;white-space:nowrap;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{font-weight:500;opacity:.75}
+th:first-child,td:first-child{text-align:left;padding-left:0}
+.usage-ranking{display:flex;flex-direction:column;gap:9px;min-width:680px}
+.rank{display:grid;grid-template-columns:minmax(120px,240px) 1fr 140px repeat(2,145px);gap:10px;align-items:center;font-size:12.5px}
+.rank span:nth-last-child(-n+3){text-align:right}
+.rank.header{opacity:.7;font-size:12px}
 .rank-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .rank-track{height:8px;background:var(--line);border-radius:5px;overflow:hidden}
 .rank-fill{height:100%;background:var(--accent);border-radius:5px}
@@ -98,7 +105,7 @@ a.more{font-size:12.5px;text-decoration:none;color:var(--accent)}
 <a class="more" href="/plugins/ledger/detail">看明细 →</a></p>
 <div id="chart">
   <div class="stats-grid">${
-    [0, 1, 2, 3].map(() => '<div class="card skel-card"><small>&nbsp;</small><div class="val">0</div><div class="foot">&nbsp;</div></div>').join("")
+    Array.from({ length: 9 }).map(() => '<div class="card skel-card"><small>&nbsp;</small><div class="val">0</div><div class="foot">&nbsp;</div></div>').join("")
   }</div>
   <div class="panel"><div class="panel-head"><h2>每日输入 token</h2></div>
   <div class="skel-bars">${
@@ -155,7 +162,12 @@ function short(v){
   if (v >= 1e3) return (v/1e3).toFixed(v>=1e4?0:1)+"K";
   return String(Math.round(v));
 }
-function money(v){return "$" + Number(v||0).toFixed(4);}
+function money(v){return v == null ? "—" : "$" + Number(v).toFixed(4);}
+function duration(ms){
+  return ms == null ? "—" : ms < 1000 ? Number(ms.toFixed(1))+" ms" : (ms/1000).toFixed(2)+" s";
+}
+function countLabel(count){return "n="+n(count);}
+function average(ms,count){return count ? duration(ms)+" ("+countLabel(count)+")" : "—";}
 function moneyTick(v){
   v = Number(v||0);
   if (v >= 1000) return "$" + (v/1000).toFixed(v>=10000?0:1) + "k";
@@ -174,9 +186,13 @@ function cards(s){
   var list = [
     ["请求", n(s.rounds) + " 次", "日志里落盘的每一次"],
     ["输入 token", short(s.input), "每轮重发的上下文"],
-    ["输出 token", short(s.output), "模型写出来的部分"],
+    ["输出 token", short(s.output), "模型写出来的部分（含已上报的思考）"],
     ["缓存命中", rate + "%", "全部模型按 token 量合并算", "缓存命中 = 所有模型、所有请求的 cached tokens 之和 ÷ 输入 tokens 之和。按 token 量加权，不是各模型命中率的平均。"],
-    ["参考金额", money(s.cost), "按你填的价目重算"]
+    ["参考金额", money(s.cost), "按你填的价目重算"],
+    ["平均每次耗时", duration(s.avgTotalMs), countLabel(s.totalMsN) + " · 中位 " + duration(s.p50TotalMs)],
+    ["平均首字", duration(s.avgFirstTextMs), countLabel(s.firstTextMsN) + " · 中位 " + duration(s.p50FirstTextMs)],
+    ["思考占比", s.reasoningPct == null ? "—" : s.reasoningPct.toFixed(1) + "%", countLabel(s.reasoningN) + " · 占全部输出"],
+    ["缓存省下", money(s.saved), "与全按输入价相比"]
   ];
   return '<div class="stats-grid">' + list.map(function(c){
     var tip = c[3] ? ' title="' + esc(c[3]) + '"' : '';
@@ -283,15 +299,46 @@ function ranking(models, metric){
   var key = cost ? "cost" : "input";
   var top = models.slice().sort(function(a,b){ return (Number(b[key])||0) - (Number(a[key])||0); }).slice(0, 8);
   var max = Math.max.apply(null, top.map(function(m){return Number(m[key])||0;}));
-  return '<div class="usage-ranking">' + top.map(function(m){
+  var head = '<div class="rank header"><span>模型</span><span></span><span>请求 · ' + (cost ? "参考金额" : "输入") + '</span><span>平均耗时</span><span>平均首字</span></div>';
+  return '<div class="scroll"><div class="usage-ranking">' + head + top.map(function(m){
     var v = Number(m[key])||0;
     var w = (max > 0 && v > 0) ? Math.max(2, Math.round(v/max*100)) : 0;
     var val = cost ? (m.cost == null ? "未配价目" : money(m.cost)) : short(m.input);
     var name = m.provider + "|" + (m.label || m.modelId);
     return '<div class="rank"><span class="rank-name" title="'+esc(name)+'">'+esc(name)+'</span>'+
       '<div class="rank-track"><div class="rank-fill" style="width:'+w+'%"></div></div>'+
-      '<span class="rank-value">'+n(m.rounds)+' 次 · '+val+'</span></div>';
-  }).join("") + "</div>";
+      '<span class="rank-value">'+esc(n(m.rounds)+' 次 · '+val)+'</span>'+
+      '<span>'+esc(average(m.avgTotalMs,m.totalMsN))+'</span>'+
+      '<span>'+esc(average(m.avgFirstTextMs,m.firstTextMsN))+'</span></div>';
+  }).join("") + "</div></div>";
+}
+function table(headers, rows){
+  if (!rows.length) return '<p class="sub">所选日期没有记录。</p>';
+  return '<div class="scroll"><table><thead><tr>'+headers.map(function(h){
+    return '<th>'+esc(h)+'</th>';
+  }).join("")+'</tr></thead><tbody>'+rows.map(function(row){
+    return '<tr>'+row.map(function(cell){return '<td>'+esc(cell)+'</td>';}).join("")+'</tr>';
+  }).join("")+'</tbody></table></div>';
+}
+function diagnostics(s){
+  var reasoning = s.reasoningN ? n(s.reasoning) : "—";
+  var executions = (s.topExecutions||[]).map(function(e){
+    return [e.session, e.startedAt, n(e.requests), n(e.input), money(e.cost)];
+  });
+  var providers = (s.byProvider||[]).map(function(p){
+    return [p.provider, n(p.rounds), n(p.input), n(p.output), n(p.cached), money(p.cost)];
+  });
+  return '<div class="panel"><h2>缓存与思考</h2>'+
+    '<p>缓存省下的钱 <b>'+esc(money(s.saved))+'</b> · 思考 token <b>'+esc(reasoning)+'</b>（'+
+    esc(countLabel(s.reasoningN))+' · 占输出 '+esc(s.reasoningPct == null ? "—" : s.reasoningPct.toFixed(1)+"%")+'） · 思考估算 <b>'+esc(money(s.reasoningCost))+'</b></p>'+
+    '<p class="sub">金额只汇总有对应单价的部分。思考费用已包含在输出费用中。</p>'+
+    '<h2>失败 / 截断</h2><p>错误事件 <b>'+esc(n(s.errorEvents))+'</b> 次 · 输出截断 <b>'+
+    esc(n(s.truncated))+'</b> 次。error 事件数不等于 LLM 请求失败数。</p></div>'+
+    '<div class="panel"><div class="panel-head"><h2>最贵的执行</h2><span class="badge">共 '+
+    esc(n(s.executionsTotal))+' 次</span></div><p class="sub">按已知金额降序，未定价的执行按输入量排在后面，最多显示 10 次。</p>'+
+    table(["会话","开始时间","请求","输入","参考金额"],executions)+'</div>'+
+    '<div class="panel"><div class="panel-head"><h2>按 provider 汇总</h2></div>'+
+    table(["提供商","请求","输入","输出","缓存命中","参考金额"],providers)+'</div>';
 }
 var PALETTE = ["#5b7cfa","#8f88e8","#4fb3a3","#e0a04a","#d4727c","#6aa6d8","#9c8f5e","#7d7f8c"];
 function pickDays(v, fallback, allowed){
@@ -413,7 +460,8 @@ function render(){
       '<div class="panel"><div class="panel-head"><h2>模型排名</h2>' +
       rangeTabs("rankdays", state.rankDays, [[1,"今日"],[7,"近7日"],[30,"近30日"]]) +
       rankMetricTabs(state.rankMetric) + '</div>' +
-      ((rd && rd.ok) ? ranking(rd.summary.byModelTotal || rd.summary.byModel || [], state.rankMetric) : failNote("rank", rd)) + '</div>';
+      ((rd && rd.ok) ? ranking(rd.summary.byModelTotal || rd.summary.byModel || [], state.rankMetric) : failNote("rank", rd)) + '</div>' +
+      diagnostics(cd.summary);
     bind();
   });
 }
