@@ -177,6 +177,7 @@ test("session names from memory/index.json, blank or missing names and broken in
 async function handlers(cfg: Config) {
   const pages = new Map(), apis = new Map(), tools = new Map();
   const register = (map: Map<string, unknown>) => (path: string, handler: unknown) => {
+    assert.ok(!map.has(path), "duplicate registration: " + path);
     map.set(path, handler);
     return () => map.delete(path);
   };
@@ -189,14 +190,14 @@ async function handlers(cfg: Config) {
   for (const name of ["save", "price"]) assert.ok(apis.has("/plugins/ledger/" + name));
   for (const name of ["", "days", "log", "detail", "export.csv"]) assert.ok(pages.has("/plugins/ledger/" + name));
   assert.ok(!apis.has("/plugins/ledger/export.csv"));
-  return async (path: string) => {
+  return async (path: string, expectedStatus = 200) => {
     const url = "/plugins/ledger/" + path;
     let status = 0, headers: Record<string, string> = {}, body = "";
     await pages.get(url.split("?")[0])({ url, method: "GET" }, {
       writeHead(code: number, values: Record<string, string>) { status = code; headers = values; },
       end(data: string) { body = data; },
     });
-    assert.equal(status, 200);
+    assert.equal(status, expectedStatus);
     return { headers, body };
   };
 }
@@ -269,4 +270,253 @@ test("yesterday offset (offset=1) and the yesterday hour chart", async t => {
   assert.equal(body.summary.from, "2026-12-19");
   assert.equal(body.summary.to, "2026-12-19");
   assert.equal(body.summary.byHour24Prev[23].rounds, 1);
+});
+
+const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+
+async function dashboard(cfg: Config, fetch: (url: string) => Promise<unknown>) {
+  const script = (await (await handlers(cfg))("")).body.split("<script>").at(-1)!.split("</script>")[0];
+  const buttons = ["y", "1", "7", "30"].map(value => ({
+    className: value === "7" ? "on" : "", getAttribute: () => value, onclick() {},
+  }));
+  const yesterday = { getAttribute: () => "y", onclick() {} };
+  const box = { innerHTML: "", parentNode: { insertBefore() {} },
+    querySelectorAll: (key: string) => key === "[data-carddays]" ? buttons : key === "[data-hourday]" ? [yesterday] : [] };
+  const document = { getElementById: (id: string) => id === "chart" ? box : null, createElement: () => ({}) };
+  const vm: any = { window: {}, document, fetch };
+  runInNewContext(script, vm);
+  await flush();
+  return { box, vm, buttons, yesterday };
+}
+
+test("pending selection, out-of-order responses, yesterday hours and retry", async t => {
+  const cfg = await fixture(t);
+  const data = await summarize(cfg, 1, now);
+  const pending = new Map<string, (body: object) => void>();
+  const { box, yesterday, buttons } = await dashboard(cfg, url => new Promise(resolve => {
+    pending.set(url.split("?")[1], body => resolve({ json: () => body }));
+  }));
+  const send = async (key: string, data: object) => {
+    assert.ok(pending.has(key));
+    pending.get(key)!(data);
+    pending.delete(key);
+    await flush();
+  };
+  await send("days=7", { ok: true, summary: data });
+  buttons[0].onclick();
+  assert.equal(buttons[2].className, "on", "keep old highlight while old data is visible");
+  buttons[1].onclick();
+  yesterday.onclick();
+  await send("days=1", { ok: true, summary: data });
+  assert.ok(box.innerHTML.includes('data-carddays="1" class="on"'));
+  assert.ok(box.innerHTML.includes('data-hourday="y" class="on"'));
+  assert.ok(box.innerHTML.includes("23:00 · 10"));
+  const latest = box.innerHTML;
+  await send("days=1&offset=1", { ok: false, error: "late" });
+  assert.equal(box.innerHTML, latest);
+  buttons[0].onclick();
+  await send("days=1&offset=1", { ok: false, error: "<oops>" });
+  assert.ok(box.innerHTML.includes("&lt;oops&gt;"));
+  buttons[0].onclick();
+  await send("days=1&offset=1", { ok: true });
+  assert.ok(box.innerHTML.includes("缺少统计结果"));
+  buttons[0].onclick();
+  await send("days=1&offset=1", { ok: true, summary: await summarize(cfg, 1, now, undefined, 1) });
+  assert.ok(box.innerHTML.includes('data-carddays="y" class="on"'));
+});
+
+test("zero and unknown amounts differ on both charts and in ranking", async t => {
+  const cfg = await fixture(t);
+  const summary = await summarize({ ...cfg, price: {} }, 1, now);
+  const { vm } = await dashboard(cfg, async () => ({ json: () => ({ ok: true, summary }) }));
+  const rank = vm.ranking([{ label: "unknown", cost: null }, { label: "free", cost: 0 }], "cost");
+  assert.ok(rank.indexOf("free") < rank.indexOf("unknown"));
+  for (const [fn, slots] of [[vm.hour24Chart, summary.byHour24], [vm.dayChart, summary.byDay]] as const) {
+    assert.match(fn(slots, "cost"), /未配价目/);
+    const free = fn(slots.map(s => ({ ...s, cost: s.rounds ? 0 : null })), "cost");
+    assert.ok(free.includes("$0.0000") && !free.includes("还没有记录"));
+  }
+  for (const key of ["chartdays", "rankdays", "rankmetric", "metric"]) assert.ok(vm.box.innerHTML.includes("data-" + key));
+});
+
+test("negative cache savings, untrusted long session name and model labels", async t => {
+  const root = await temporaryDirectory(t);
+  const cfg = { logDir: join(root, "logs", "executions"), timezone: "UTC", price: { fast: { input: 1, cached: 2, output: 0 } } };
+  await log(cfg, "a", "20261220-x", [event("context", { provider: "<p>", model_id: "fast", model: '<img src="x">' }),
+    result(1e6, 0, 1e6)]);
+  await mkdir(join(root, "memory"));
+  await writeFile(join(root, "memory", "index.json"), JSON.stringify({ sessions: { a: { name: '<svg>"&' + "长".repeat(500) } } }));
+  const summary = await summarize(cfg, 1, now);
+  assert.equal(summary.saved, -1);
+  const { box } = await dashboard(cfg, async () => ({ json: () => ({ ok: true, summary }) }));
+  assert.ok((await (await handlers(cfg))("")).body.includes("overflow-wrap:anywhere"));
+  for (const part of ["&lt;p&gt;", "&lt;img", "&lt;svg&gt;&quot;&amp;", "缓存多付", "$1.0000"])
+    assert.ok(box.innerHTML.includes(part), part);
+  assert.doesNotMatch(box.innerHTML, /<img|<svg|undefined|NaN/);
+});
+
+test("missing price components, invalid rates and explicit free rates", async t => {
+  const cfg = { logDir: await temporaryDirectory(t), timezone: "UTC", price: {} };
+  await log(cfg, "a", "20261220-x", [context, result(10, 1, 5, 1)]);
+  for (const fast of [{ output: 1 }, { input: -2, output: 1 }, { input: 2, output: 1, cached: -1 }]) {
+    const s = await summarize({ ...cfg, price: { fast } }, 1, now);
+    assert.deepEqual([s.cost, s.saved, s.pricedRounds, s.reasoningCost], [null, null, 0, 0.000001]);
+  }
+  const free = await summarize({ ...cfg, price: { fast: { input: 0, output: 0 } } }, 1, now);
+  assert.deepEqual([free.cost, free.saved, free.pricedRounds], [0, 0, 1]);
+  await log(cfg, "a", "20261220-y", [context, result(10, 0, 5)]);
+  const partial = await summarize({ ...cfg, price: { fast: { input: 2, cached: 1 } } }, 1, now);
+  assert.deepEqual([partial.rounds, partial.pricedRounds, partial.saved, partial.cost,
+    partial.byHour24[10].cost, partial.topSessions[0].cost], [2, 1, 0.00001, 0.000015, 0.000015, 0.000015]);
+  const legacy = await summarize({ ...cfg, price: { fast: { input: "2", output: "1" } } as any }, 1, now);
+  assert.deepEqual([legacy.cost, legacy.saved, legacy.pricedRounds], [0.000041, 0, 2]);
+});
+
+
+test("calendar windows at both DST changes, repeated and missing hours", async t => {
+  const cfg = { logDir: await temporaryDirectory(t), timezone: "America/New_York", price: {} };
+  for (const [stamp, date, before, today, hour] of [
+    ["20260308", "2026-03-08", "2026-03-07", "2026-03-09T04:15:00Z", 3],
+    ["20261101", "2026-11-01", "2026-10-31", "2026-11-02T04:45:00Z", 1],
+  ] as const) {
+    const fall = hour === 1;
+    await log(cfg, "a", stamp, [
+      result(11, 1, 0, 0, {}, date + "T01:15:00" + (fall ? "-04:00" : "-05:00")),
+      result(19, 1, 0, 0, {}, date + (fall ? "T01:15:00-05:00" : "T03:15:00-04:00")),
+    ]);
+    const s = await summarize(cfg, 2, Date.parse(today), "a", fall ? 0 : 1);
+    assert.deepEqual([s.from, s.to, s.days, s.input], [before, date, 2, 30]);
+    const slots = fall ? s.byHour24 : s.byHour24Prev;
+    assert.equal(slots.length, 24);
+    assert.equal(slots[hour].input, fall ? 30 : 19);
+    assert.equal(slots[2].rounds, 0);
+    assert.equal(s.byHour24Prev[0].day, fall ? before : date);
+  }
+});
+
+test("UTC filename before yesterday, Shanghai year boundary and Brisbane midnight", async t => {
+  const cfg = { logDir: await temporaryDirectory(t), timezone: "Asia/Shanghai", price: {} };
+  const at = Date.parse("2027-01-01T06:00:00Z");
+  await log(cfg, "a", "20261230", [result(3, 0, 0, 0, {}, "2026-12-30T16:00:00Z")]);
+  await log(cfg, "a", "20261231", [
+    result(4, 0, 0, 0, {}, "2026-12-31T15:59:59.999Z"),
+    result(5, 0, 0, 0, {}, "2026-12-31T16:00:00Z"),
+  ]);
+  const s = await summarize(cfg, 1, at);
+  const y = await summarize(cfg, 1, at, undefined, 1);
+  assert.deepEqual(s.byHour24Prev, y.byHour24Prev);
+  assert.deepEqual([s.to, s.byHour24[0].input, y.to, y.byHour24Prev[23].input, y.input],
+    ["2027-01-01", 5, "2026-12-31", 4, 7]);
+  const b = await summarize({ ...cfg, timezone: "Australia/Brisbane" }, 1, at);
+  assert.deepEqual([b.input, b.byHour24[1].input, b.byHour24[2].input], [9, 4, 5]);
+});
+
+test("days and offset normalization across GET, CSV and direct calls", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const cfg = { logDir: await temporaryDirectory(t), timezone: "UTC", price: {} };
+  const get = await handlers(cfg);
+  for (const [value, expected] of [["0", 1], ["-3", 1], ["2.9", 2], ["1e10", 60],
+    ["NaN", 7], ["abc", 7], ["Infinity", 60], ["-Infinity", 1]] as const) {
+    const s = JSON.parse((await get("days?days=" + value + "&offset=" + value)).body).summary;
+    assert.deepEqual([s.days, s.to], [expected, "2026-12-20"]);
+    const csv = await get("export.csv?days=" + value);
+    assert.ok(csv.headers["Content-Disposition"].includes(s.from + "_" + s.to));
+    assert.equal(csv.body.split("\r\n").length, 2);
+    const direct = await summarize(cfg, Number(value), now, undefined, Number(value));
+    assert.deepEqual([direct.days, direct.from, direct.to], [expected, s.from, s.to]);
+  }
+  const missing = await handlers({ ...cfg, logDir: "" });
+  assert.match((await missing("export.csv", 400)).body, /日志目录/);
+});
+
+test("session scope matches only session directory, never a shared ancestor or filename", async t => {
+  const cfg = { logDir: join(await temporaryDirectory(t), "logs", "executions"), timezone: "UTC", price: {} };
+  await log(cfg, "logs", "20261220-a", [result(1, 1, 0)]);
+  await log(cfg, "other", "20261220-b", [result(9, 1, 0)]);
+  for (const [id, expected] of [["logs", 1], ["20261220-b.jsonl", 0], ["", 0]] as const)
+    assert.equal((await summarize(cfg, 1, now, id)).input, expected);
+});
+
+test("cap cache per request before pricing, ignore invalid tokens and performance", async t => {
+  const cfg = { logDir: await temporaryDirectory(t), timezone: "UTC", price: { fast: { input: 2, cached: 1, output: 4 } } };
+  await log(cfg, "a", "20261220-a", [context,
+    result(10, 2, 11, 9, { performance: { total_ms: -1, first_text_ms: "10" } }),
+    result(10, 1, 0, -1, { performance: null }),
+    result(-2, -1, -3), event("model_result", { usage: { prompt_tokens: "Infinity" } }),
+    event("model_result", { usage: "oops", performance: { total_ms: 7 } }),
+  ]);
+  const s = await summarize(cfg, 1, now);
+  assert.deepEqual([s.input, s.output, s.cached, s.rounds, s.reasoning, s.reasoningN, s.totalMsN, s.firstTextMsN],
+    [20, 3, 10, 4, 2, 1, 1, 0]);
+  assert.equal(s.saved, 0.00001);
+  for (const r of [s, s.byDay[0], s.byProvider[0], s.topExecutions[0], s.topSessions[0], s.byHour24[10]])
+    assert.equal(r.cost, 0.000042);
+});
+
+test("malformed records cannot drop a whole file or leave ghost hourly usage", async t => {
+  const cfg = { logDir: await temporaryDirectory(t), timezone: "UTC", price: {} };
+  await log(cfg, "a", "20261220-a", [context, result(1, 0, 0),
+    { ts: { toString: false } }, event("context", { provider: { toString: false } }),
+    result(2, 0, 0), event("model_result", { usage: { prompt_tokens: { toString: null } } })]);
+  const s = await summarize(cfg, 1, now);
+  assert.deepEqual([s.skipped, s.input, s.byHour24[10].input, s.byProvider[0]?.provider], [0, 3, 3, "p"]);
+});
+
+test("same model id changing model within an hour uses both prices and CSV labels", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const cfg = { logDir: await temporaryDirectory(t), timezone: "UTC", price: { m: { input: 1 }, n: { input: 3 } } };
+  await log(cfg, "a", "20261220-a", [context, result(1e6, 0, 0),
+    event("context", { model_id: "fast", model: "n" }), result(1e6, 0, 0)]);
+  const s = await summarize(cfg, 1, now);
+  assert.deepEqual([s.cost, s.byHour24[10].cost, s.byModel.length, s.executionsTotal], [4, 4, 2, 1]);
+  const csv = (await (await handlers(cfg))("export.csv")).body;
+  for (const label of ["m", "n"]) assert.ok(csv.includes(",p,fast," + label + ",1,1000000,"));
+});
+
+test("CSV quotes multiline Unicode and protects all formula prefixes", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const cfg = { logDir: await temporaryDirectory(t), timezone: "UTC", price: {} };
+  for (const [i, prefix] of ["=", "+", "-", "@", "\t", "\r", "\n", " @"].entries())
+    await log(cfg, "a", "20261220-" + i, [event("context", { provider: prefix + "值", model: '名,\r\n"行"' }), result(1, 1, 0)]);
+  const csv = (await (await handlers(cfg))("export.csv")).body;
+  for (const p of ["=", "+", "-", "@", "\t", " @"]) assert.ok(csv.includes(",'"+p+"值,"));
+  for (const p of ["\r", "\n"]) assert.ok(csv.includes(",\"'"+p+"值\","));
+  assert.equal(csv.split('"名,\r\n""行"""').length, 17);
+});
+
+test("usage_daily handles invalid timezone and missing config without throwing", async t => {
+  const cfg = { logDir: await temporaryDirectory(t), timezone: "Invalid/Zone", price: {} };
+  const tools = new Map();
+  await apply({ config: { read: async () => cfg }, logger: { info() {} }, web: { page() {} },
+    tools: { register: (tool: any) => tools.set(tool.name, tool) } } as any);
+  const run = () => tools.get("usage_daily").run({}, { id: "a", permission: "ask" });
+  const invalid = await run();
+  assert.equal(invalid.summary, null);
+  assert.match(invalid.text, /Invalid\/Zone/);
+  cfg.logDir = "";
+  assert.match((await run()).text, /日志目录/);
+});
+
+test("provider sums, tied ranks, explicit zero before unknown, no double counted executions", async t => {
+  const cfg = { logDir: await temporaryDirectory(t), timezone: "UTC", price: { fast: { input: 0, output: 0 } } };
+  for (const id of ["b", "a"]) await log(cfg, id, "20261220-tie", [context, result(10, 1, 0), result(10, 1, 0)]);
+  await log(cfg, "x", "20261220-free", [event("context", { provider: "q", model: "other" }), result(100, 1, 0)]);
+  const s = await summarize(cfg, 1, now);
+  assert.deepEqual([s.executionsTotal, s.rounds, s.input, s.byProvider.reduce((n, r) => n + r.input, 0)], [3, 5, 140, 140]);
+  assert.deepEqual(s.topExecutions.map(r => r.cost), [0, 0, null]);
+  assert.deepEqual(s.topSessions.map(r => r.cost), [0, 0, null]);
+  assert.deepEqual(s.topSessions, (await summarize(cfg, 1, now)).topSessions);
+});
+
+test("many models in one hour keep all segments, counts and the shortened legend", async t => {
+  const cfg = { logDir: await temporaryDirectory(t), timezone: "UTC", price: {} };
+  const events = Array.from({ length: 1000 }, (_, i) => [
+    event("context", { provider: "p", model: "m" + i }), result(1, 0, 0),
+  ]).flat();
+  await log(cfg, "a", "20261220-many", events);
+  const summary = await summarize(cfg, 1, now);
+  assert.deepEqual([summary.byHour24[10].parts.length, summary.input, summary.executionsTotal], [1000, 1000, 1]);
+  const { box } = await dashboard(cfg, async () => ({ json: () => ({ ok: true, summary }) }));
+  assert.ok(box.innerHTML.includes('class="legend-more">+992'));
+  assert.equal(box.innerHTML.split('class="hour-seg"').length - 1, 2000);
 });

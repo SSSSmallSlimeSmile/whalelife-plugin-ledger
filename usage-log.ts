@@ -17,6 +17,11 @@ import { VERIFIED } from "./prices.ts";
 
 const DAY_MS = 86400000;
 
+function dayCount(raw: unknown, fallback = 7) {
+  const n = typeof raw === "string" || typeof raw === "number" ? Number(raw) : NaN;
+  return Number.isNaN(n) ? fallback : Math.min(60, Math.max(1, Math.trunc(n)));
+}
+
 export type Price = { input?: number; output?: number; cached?: number };
 export type Config = {
   /** 执行日志目录，例如 <宿主目录>\logs\executions；为空时工具直接报「没配」。 */
@@ -71,14 +76,20 @@ async function loadConfig(ctx: Context): Promise<Config> {
 }
 
 /** 日志文件名以 YYYYMMDD 开头；只挑需要的那些，别把几 GB 全读一遍。 */
-async function jsonlFiles(dir: string, since: string) {
+async function jsonlFiles(dir: string, since: string, scopeSession?: string, nested = false) {
   const out: string[] = [];
   let entries;
   try { entries = await readdir(dir, { withFileTypes: true }); } catch { return out; }
   for (const entry of entries) {
+    // 限定会话时只进入同名直属目录，不把祖先、文件名或链接当成会话。
+    if (scopeSession !== undefined && !nested && (!entry.isDirectory() || entry.name !== scopeSession)) continue;
     const full = join(dir, entry.name);
-    if (entry.isDirectory()) { out.push(...await jsonlFiles(full, since)); continue; }
-    if (!entry.name.endsWith(".jsonl")) continue;
+    if (entry.isDirectory()) {
+      if (scopeSession === undefined || !nested)
+        for (const file of await jsonlFiles(full, since, scopeSession, true)) out.push(file);
+      continue;
+    }
+    if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
     const stamp = entry.name.slice(0, 8);
     if (!/^\d{8}$/.test(stamp) || stamp < since) continue;
     out.push(full);
@@ -123,12 +134,17 @@ function addUsage(target: Totals, row: Totals) {
 
 // 分组时保留原始样本，不能用各组平均值或中位数再求平均。仅将统计结果放进 JSON。
 function samples() {
-  return { totalMs: [] as number[], firstTextMs: [] as number[], reasoning: 0, reasoningN: 0, truncated: 0 };
+  return { totalMs: [] as number[], firstTextMs: [] as number[], reasoning: 0, reasoningN: 0, truncated: 0, pricedRounds: 0 };
 }
 type Bucket = ModelUsage & ReturnType<typeof samples>;
 
 function measured(value: unknown): value is number {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+  return typeof value === "number" && value >= 0 && value <= Number.MAX_SAFE_INTEGER;
+}
+
+function tokens(value: unknown) {
+  const n = typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value;
+  return measured(n) && Number.isInteger(n) ? n : 0;
 }
 
 function timing(values: number[]) {
@@ -149,16 +165,15 @@ function aggregate(rows: Bucket[], prices: Config["price"]) {
     reasoning += row.reasoning;
     reasoningN += row.reasoningN;
     truncated += row.truncated;
-    if (row.cost === null) continue;
-    pricedRounds += row.rounds;
+    if (!row.rounds) continue;
+    pricedRounds += row.pricedRounds;
     const p = priceFor(prices, row.provider, row.modelId, row.model);
     if (!p) continue;
     if (row.reasoningN && measured(p.output))
       reasoningCost = (reasoningCost ?? 0) + row.reasoning * p.output / 1e6;
     // 全价减实际价，直接取命中部分差额，避免大数相减造成精度损失。
-    if (p.cached == null) saved ??= 0;
-    else if (measured(p.input) && measured(p.cached))
-      saved = (saved ?? 0) + Math.min(row.cached, row.input) * (p.input - p.cached) / 1e6;
+    if (measured(p.input) && measured(p.cached))
+      saved = (saved ?? 0) + row.cached * (p.input - p.cached) / 1e6;
   }
   const ms = timing(rows.flatMap(row => row.totalMs));
   const first = timing(rows.flatMap(row => row.firstTextMs));
@@ -189,14 +204,17 @@ async function readExecution(
   for (const line of text.split("\n")) {
     let row: any;
     try { row = JSON.parse(line); } catch { continue; }
-    const at = Date.parse(row?.ts);
+    if (typeof row?.ts !== "string") continue;
+    const at = Date.parse(row.ts);
     if (!Number.isFinite(at)) continue;
     if (!startedAt) startedAt = String(row.ts);
     // 跨夜时窗口外的 context 仍决定后续请求的归属。
     if (row.kind === "context") {
-      provider = String(row.data?.provider ?? provider);
-      modelId = String(row.data?.model_id ?? row.data?.model ?? modelId);
-      model = String(row.data?.model ?? model);
+      const data = row.data;
+      if (typeof data?.provider === "string") provider = data.provider;
+      const id = data?.model_id ?? data?.model;
+      if (typeof id === "string") modelId = id;
+      if (typeof data?.model === "string") model = data.model;
     }
     const day = clock.dayOf(at);
     const inRange = wanted.has(day);
@@ -208,10 +226,13 @@ async function readExecution(
     }
     if (row.kind !== "model_result") continue;
     const { usage, performance, finish_reason } = row.data ?? {};
-    const delta = usage ? {
-      rounds: 1, input: Number(usage.prompt_tokens) || 0, output: Number(usage.completion_tokens) || 0,
-      cached: Number(usage.prompt_tokens_details?.cached_tokens) || 0, cost: null,
+    const input = tokens(usage?.prompt_tokens);
+    const delta: Totals | null = usage && typeof usage === "object" && !Array.isArray(usage) ? {
+      rounds: 1, input, output: tokens(usage.completion_tokens),
+      cached: Math.min(input, tokens(usage.prompt_tokens_details?.cached_tokens)), cost: null,
     } : null;
+    // 缺少本次实际用到的单价就不计这次费用，不影响同一组内可计价的请求。
+    if (delta) delta.cost = costOf({ ...delta, day, provider, modelId, model }, price);
     if (inRange) {
       requests++;
       const key = JSON.stringify([day, provider, modelId, model]);
@@ -226,17 +247,19 @@ async function readExecution(
       // 保留旧 rounds 口径，仅统计有 usage 的请求。
       if (usage && delta) {
         const reasoning = usage.completion_tokens_details?.reasoning_tokens;
-        if (measured(reasoning) && measured(usage.completion_tokens)) {
+        if (measured(reasoning) && Number.isInteger(reasoning) &&
+            measured(usage.completion_tokens) && Number.isInteger(usage.completion_tokens)) {
           bucket.reasoningN++;
           bucket.reasoning += Math.min(reasoning, usage.completion_tokens);
         }
+        if (delta.cost !== null) bucket.pricedRounds++;
         addUsage(bucket, delta);
       }
     }
     // 钟点图固定看「今天 / 昨天」两天，与本次统计范围（wanted）无关。
     if (inHour && delta) {
       const hour = clock.hourOf(at);
-      const hourKey = JSON.stringify([day, hour, provider, modelId]);
+      const hourKey = JSON.stringify([day, hour, provider, modelId, model]);
       let slot = hourly.get(hourKey);
       if (!slot) {
         slot = { day, hour, row: { day, provider, modelId, model, ...emptyUsage() } };
@@ -247,7 +270,7 @@ async function readExecution(
   }
   const total = emptyUsage();
   for (const row of rows.values()) {
-    if (row.rounds) row.cost = costOf(row, price);
+    settle(row, price);
     addUsage(total, row);
   }
   const execution: Execution | null = inWindow ? {
@@ -258,19 +281,20 @@ async function readExecution(
   return { rows, execution, errorEvents };
 }
 
-/** 把「钟点|provider|modelId」的桶按钟点并起来，顺手算钱。 */
+/** 将已计价的模型用量按钟点合并。 */
 type HourPart = { name: string; rounds: number; input: number; output: number; cost: number | null };
 type HourSlot = { hour: number; day: string; label: string; rounds: number; input: number; output: number; cost: number | null; parts: HourPart[] };
 
 function mergeHours(
   hourly: Map<string, { day: string; hour: number; row: ModelUsage }>,
-  price: Record<string, Price>,
+  price: Config["price"],
   today: string,
 ): HourSlot[] {
   // 固定显示「今天」的 00:00–24:00，24 格不多不少。
   // 之前的滚动窗口（now-23h → now）在凌晨看会一头雾水，也看不出今天到底是几点花的。
   // 现在左侧永远是 00:00，还没到的小时留空。
   const slots: HourSlot[] = [];
+  const parts = new Map<string, HourPart>();
   const index = new Map<string, HourSlot>();
   for (let hour = 0; hour < 24; hour += 1) {
     const pad = String(hour).padStart(2, "0");
@@ -281,29 +305,41 @@ function mergeHours(
   for (const { day, hour, row } of hourly.values()) {
     const slot = index.get(`${day}|${hour}`);
     if (!slot) continue;
-    const cost = costOf(row, price);
+    settle(row, price);
+    const cost = row.cost;
     slot.rounds += row.rounds;
     slot.input += row.input;
     slot.output += row.output;
     if (cost !== null) slot.cost = (slot.cost ?? 0) + cost;
     const name = row.modelId || row.model || row.provider || "?";
-    const part = slot.parts.find((p) => p.name === name);
+    const key = JSON.stringify([hour, name]);
+    const part = parts.get(key);
     if (part) {
       part.rounds += row.rounds;
       part.input += row.input;
       part.output += row.output;
       if (cost !== null) part.cost = (part.cost ?? 0) + cost;
     } else {
-      slot.parts.push({ name, rounds: row.rounds, input: row.input, output: row.output, cost });
+      const item = { name, rounds: row.rounds, input: row.input, output: row.output, cost };
+      parts.set(key, item);
+      slot.parts.push(item);
     }
   }
   for (const slot of slots) slot.parts.sort((a, b) => b.input - a.input);
   return slots;
 }
 
+// 旧设置表单可存入数字字符串。非法缓存价不能退回普通输入价。
+function rate(value: unknown) {
+  const n = typeof value === "string" && value.trim() ? Number(value) : value;
+  return measured(n) ? n : NaN;
+}
+
 function priceFor(price: Record<string, Price>, provider: string, modelId: string, model: string) {
   for (const key of [`${provider}|${modelId}`, `${provider}|${model}`, modelId, model]) {
-    if (Object.hasOwn(price, key) && price[key] != null) return price[key];
+    if (!Object.hasOwn(price, key) || price[key] == null) continue;
+    const p = price[key];
+    return { input: rate(p.input), output: rate(p.output), cached: rate(p.cached ?? p.input) };
   }
   return null;
 }
@@ -313,8 +349,14 @@ function costOf(row: ModelUsage, price: Record<string, Price>) {
   if (!p) return null;
   const cached = Math.min(row.cached, row.input);
   const fresh = row.input - cached;
-  const amount = (fresh * (p.input ?? 0) + cached * (p.cached ?? p.input ?? 0) + row.output * (p.output ?? 0)) / 1e6;
+  const amount = ((fresh ? fresh * p.input : 0) + (cached ? cached * p.cached : 0) +
+    (row.output ? row.output * p.output : 0)) / 1e6;
   return Number.isFinite(amount) ? amount : null;
+}
+
+// 整组可计价时只做一次乘除，减少浮点累加误差。否则保留已定价请求的小计。
+function settle(row: ModelUsage, price: Config["price"]) {
+  if (row.rounds) row.cost = costOf(row, price) ?? row.cost;
 }
 
 export type Summary = Metrics & {
@@ -366,19 +408,21 @@ export async function summarize(cfg: Config, days: number, now = Date.now(), sco
   if (!cfg.logDir) throw new Error("还没配日志目录：在插件页填「执行日志目录」（<宿主目录>\\logs\\executions）再试。");
   const clock = clockFor(cfg.timezone);
   // offset=1 表示「昨天那一段」：整段窗口往回收一天（days=1 + offset=1 就是只看昨天）。
-  const anchor = now - offset * DAY_MS;
+  days = dayCount(days);
+  offset = offset === 1 ? 1 : 0;
+  // 只在日历日期上做加减。真实的本地日可能是 23 或 25 小时。
+  const today = clock.dayOf(now);
+  const calendar = Date.parse(today + "T00:00:00Z");
+  const previous = (n: number) => new Date(calendar - n * DAY_MS).toISOString().slice(0, 10);
+  const yesterday = previous(1);
   const wanted = new Set<string>();
-  for (let i = 0; i < days; i++) wanted.add(clock.dayOf(anchor - i * DAY_MS));
-  const since = clock.dayOf(anchor - Math.max(0, days) * DAY_MS).replace(/-/g, "");
+  for (let i = 0; i < days; i++) wanted.add(previous(offset + i));
+  // 昨日钟点图也要覆盖，给跨夜或 UTC 文件名前缀再留一天。
+  const since = previous(Math.max(2, days + offset)).replace(/-/g, "");
   // 范围：给了 scopeSession 就只统计那条会话的执行目录——普通调用不得看全局。
-  const allFiles = await jsonlFiles(cfg.logDir, since);
-  const files = scopeSession
-    ? allFiles.filter((file) => file.split(/[\\/]/).includes(scopeSession))
-    : allFiles;
+  const files = await jsonlFiles(cfg.logDir, since, scopeSession);
   const buckets = new Map<string, Bucket>();
   const hourly = new Map<string, { day: string; hour: number; row: ModelUsage }>();
-  const today = clock.dayOf(now);
-  const yesterday = clock.dayOf(now - DAY_MS);
   const hourDays = new Set([today, yesterday]);
   const topExecutions: Execution[] = [];
   const sessionMap = new Map<string, SessionRow>();
@@ -409,6 +453,7 @@ export async function summarize(cfg: Config, days: number, now = Date.now(), sco
       const prev = buckets.get(key);
       if (!prev) { buckets.set(key, row); continue; }
       addUsage(prev, row);
+      prev.pricedRounds += row.pricedRounds;
       prev.reasoning += row.reasoning;
       prev.reasoningN += row.reasoningN;
       prev.truncated += row.truncated;
@@ -428,11 +473,9 @@ export async function summarize(cfg: Config, days: number, now = Date.now(), sco
     for (const row of topSessions) row.sessionName = names.get(row.session) ?? null;
   }
   const rows = [...buckets.values()];
-  // 日汇总仍按整行限制缓存量并计价，执行榜则按文件独立结算。
-  for (const row of rows) if (row.rounds) row.cost = costOf(row, cfg.price);
-  // 按原来的日、提供商、配置 ID 出明细。跨天排名仍按实际模型合并旧日志和不同配置。
-  const byModel = groupRows(rows, r => JSON.stringify([r.day, r.provider, r.modelId]))
-    .map(group => modelRow(group, cfg.price)).sort((a, b) => b.input - a.input);
+  for (const row of rows) settle(row, cfg.price);
+  // 同一配置可能在当天更换实际模型，明细与 CSV 保留各自的名字和价格。
+  const byModel = rows.map(row => modelRow([row], cfg.price)).sort((a, b) => b.input - a.input);
   const label = (r: Bucket) => r.model && r.model !== "?" ? r.model : r.modelId;
   const byModelTotal = groupRows(rows, r => JSON.stringify([r.provider, label(r)]))
     .map(group => ({
@@ -513,14 +556,18 @@ export function registerUsageTools(ctx: Context, disposers: Array<() => void>) {
     },
     danger: "safe",
     async run(args: any, session: any) {
-      const days = Math.min(60, Math.max(1, Number(args?.days) || 1));
+      const days = dayCount(args?.days, 1);
       const permission = String(session?.permission ?? "ask");
       const scopeSession = permission === "full" ? undefined : String(session?.id ?? "");
       if (permission !== "full" && !scopeSession) {
         return { text: "没有可统计的范围：当前调用既没有 full 权限，也拿不到会话 id。", summary: null };
       }
       const cfg = await loadConfig(ctx);
-      const summary = await summarize(cfg, days, Date.now(), scopeSession);
+      let summary: Summary;
+      try { summary = await summarize(cfg, days, Date.now(), scopeSession); }
+      catch (error) {
+        return { text: "统计失败：" + (error instanceof Error ? error.message : String(error)), summary: null };
+      }
       const ledger = await ledgerOf(ctx, days, permission);
       const covered = ledger.ok ? estimateCoverage(summary, ledger.data) : null;
       const tail = ledger.ok
@@ -584,7 +631,7 @@ function registerPage(ctx: Context, disposers: Array<() => void>) {
   // 图表数据：主页只拿数字，不拿表格 HTML。
   const daysJson = web.page("/plugins/ledger/days", async (req: any, res: any) => {
     const url = new URL(req.url ?? "/", "http://local");
-    const days = Math.min(60, Math.max(1, Number(url.searchParams.get("days")) || 7));
+    const days = dayCount(url.searchParams.get("days"));
     const cfg = await loadConfig(ctx);
     let payload: any;
     const offset = url.searchParams.get("offset") === "1" ? 1 : 0;
@@ -597,8 +644,7 @@ function registerPage(ctx: Context, disposers: Array<() => void>) {
 
   const csv = web.page("/plugins/ledger/export.csv", async (req: any, res: any) => {
     const raw = new URL(req.url ?? "/", "http://local").searchParams.get("days");
-    const value = Number(raw ?? 7);
-    const days = Number.isNaN(value) ? 7 : Math.min(60, Math.max(1, Math.trunc(value)));
+    const days = dayCount(raw);
     let summary: Summary;
     try { summary = await summarize(await loadConfig(ctx), days); }
     catch (error: any) {
@@ -664,7 +710,7 @@ function registerPage(ctx: Context, disposers: Array<() => void>) {
   // 明细页：原来那张表，带 1/7/30 切换。
   const detail = web.page("/plugins/ledger/detail", async (req: any, res: any) => {
     const url = new URL(req.url ?? "/", "http://local");
-    const days = Math.min(60, Math.max(1, Number(url.searchParams.get("days")) || 7));
+    const days = dayCount(url.searchParams.get("days"));
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
     res.end(renderShell(days));
   }, { title: "账本详情" });
@@ -673,7 +719,7 @@ function registerPage(ctx: Context, disposers: Array<() => void>) {
   // 数据接口：只回 JSON，页面自己填进去。
   const data = web.page("/plugins/ledger/log", async (req: any, res: any) => {
     const url = new URL(req.url, "http://local");
-    const days = Math.min(60, Math.max(1, Number(url.searchParams.get("days")) || 7));
+    const days = dayCount(url.searchParams.get("days"));
     const cfg = await loadConfig(ctx);
     let summary: Summary | null = null;
     let error = "";

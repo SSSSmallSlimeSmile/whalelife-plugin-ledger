@@ -63,7 +63,7 @@ th{font-weight:500;opacity:.75}
 th:first-child,td:first-child{text-align:left;padding-left:0}
 td{vertical-align:top}
 .exec-table td:first-child,.exec-table th:first-child{width:100%}
-.sess-name{font-weight:500}
+.sess-name{font-weight:500;white-space:normal;overflow-wrap:anywhere}
 .sess-id{font-size:11px;opacity:.5;font-family:ui-monospace,Consolas,monospace}
 .usage-ranking{display:flex;flex-direction:column;gap:9px;min-width:680px}
 .rank{display:grid;grid-template-columns:minmax(120px,240px) 1fr 140px repeat(2,145px);gap:10px;align-items:center;font-size:12.5px}
@@ -167,6 +167,8 @@ function short(v){
   return String(Math.round(v));
 }
 function money(v){return v == null ? "—" : "$" + Number(v).toFixed(4);}
+function savingLabel(v){return v < 0 ? "缓存多付" : "缓存省下";}
+function savingAmount(v){return money(v == null ? null : Math.abs(v));}
 function duration(ms){
   return ms == null ? "—" : ms < 1000 ? Number(ms.toFixed(1))+" ms" : (ms/1000).toFixed(2)+" s";
 }
@@ -192,11 +194,11 @@ function cards(s){
     ["输入 token", short(s.input), "每轮重发的上下文"],
     ["输出 token", short(s.output), "模型写出来的部分（含已上报的思考）"],
     ["缓存命中", rate + "%", "全部模型按 token 量合并算", "缓存命中 = 所有模型、所有请求的 cached tokens 之和 ÷ 输入 tokens 之和。按 token 量加权，不是各模型命中率的平均。"],
-    ["参考金额", money(s.cost), "按你填的价目重算"],
+    ["参考金额", money(s.cost), s.pricedRounds < s.rounds ? "仅计入已定价的 " + n(s.pricedRounds) + " 次" : "按你填的价目重算"],
     ["平均每次耗时", duration(s.avgTotalMs), countLabel(s.totalMsN) + " · 中位 " + duration(s.p50TotalMs)],
     ["平均首字", duration(s.avgFirstTextMs), countLabel(s.firstTextMsN) + " · 中位 " + duration(s.p50FirstTextMs)],
     ["思考占比", s.reasoningPct == null ? "—" : s.reasoningPct.toFixed(1) + "%", countLabel(s.reasoningN) + " · 占全部输出"],
-    ["缓存省下", money(s.saved), "与全按输入价相比"]
+    [savingLabel(s.saved), savingAmount(s.saved), "与全按输入价相比"]
   ];
   return '<div class="stats-grid">' + list.map(function(c){
     var tip = c[3] ? ' title="' + esc(c[3]) + '"' : '';
@@ -211,6 +213,8 @@ function dayChart(days, metric){
   function fmt(v){ return isCost ? money(v) : short(v); }
   function tick(v){ return isCost ? moneyTick(v) : short(v); }
   var raw = Math.max.apply(null, days.map(val).concat([0]));
+  if (isCost && days.some(d => d.rounds) && !days.some(d => d.cost != null))
+    return '<p class="sub">有请求记录，未配价目或单价不完整。</p>';
   var step = nice(raw/4), top = step*4;
   var ticks = [4,3,2,1,0].map(function(i){return tick(step*i);});
   var grid = [4,3,2,1].map(function(i){return '<i style="bottom:'+i*25+'%"></i>';}).join("");
@@ -226,8 +230,8 @@ function dayChart(days, metric){
       return '<span class="hour-seg" style="height:'+ph.toFixed(3)+'%;background:'+modelColor(p.name)+'" title="'+esc(p.name)+'"></span>';
     }).join("");
     var fill = h ? (segs || '<span class="hour-seg" style="height:'+h.toFixed(3)+'%;background:var(--accent)"></span>') : "";
-    var tip = v
-      ? '<div class="hour-tip'+flip+'"><strong>'+esc(d.day)+' · '+fmt(v)+'</strong>'+
+    var tip = d.rounds
+      ? '<div class="hour-tip'+flip+'"><strong>'+esc(d.day)+' · '+(isCost ? money(d.cost) : fmt(v))+'</strong>'+
         (d.parts||[]).map(function(p){
           var pv = isCost ? (p.cost == null ? "—" : money(p.cost)) : short(p.input);
           return '<span class="hour-tip-row"><i style="background:'+modelColor(p.name)+'"></i>'+esc(p.name)+'<b>'+pv+'</b></span>';
@@ -260,12 +264,13 @@ function hour24Chart(hours, metric, emptyText){
   });
   if (!slots.length) return '<p class="sub">'+(emptyText||"今天还没有记录。")+'</p>';
   var raw = Math.max.apply(null, slots.map(val).concat([0]));
-  if (!raw) return '<p class="sub">'+(emptyText||"今天还没有记录。")+'</p>';
+  if (!slots.some(d => d.rounds)) return '<p class="sub">'+(emptyText||"今天还没有记录。")+'</p>';
+  if (isCost && !slots.some(d => d.cost != null))
+    return '<p class="sub">有请求记录，未配价目或单价不完整。</p>';
   var step = nice(raw/4), top = step*4;
   var ticks = [4,3,2,1,0].map(function(i){return tick(step*i);});
   var grid = [4,3,2,1].map(function(i){return '<i style="bottom:'+i*25+'%"></i>';}).join("");
-  var names = [];
-  slots.forEach(function(d){ (d.parts||[]).forEach(function(p){ if (names.indexOf(p.name) < 0) names.push(p.name); }); });
+  var names = Array.from(new Set(slots.flatMap(d => (d.parts||[]).map(p => p.name))));
   var bars = slots.map(function(d, i){
     var v = val(d);
     var flip = i > 17 ? " flip" : "";
@@ -276,7 +281,7 @@ function hour24Chart(hours, metric, emptyText){
       return '<span class="hour-seg" style="height:'+ph.toFixed(3)+'%;background:'+modelColor(p.name)+'" title="'+esc(p.name)+'"></span>';
     }).join("");
     var tip = d.rounds
-      ? '<div class="hour-tip'+flip+'"><strong>'+esc(d.label)+' · '+fmt(v)+'</strong>' +
+      ? '<div class="hour-tip'+flip+'"><strong>'+esc(d.label)+' · '+(isCost ? money(d.cost) : fmt(v))+'</strong>' +
         (d.parts||[]).map(function(p){
           var pv = isCost ? (p.cost == null ? "—" : money(p.cost)) : short(p.input);
           return '<span class="hour-tip-row"><i style="background:'+modelColor(p.name)+'"></i>'+esc(p.name)+'<b>'+pv+'</b></span>';
@@ -301,14 +306,16 @@ function ranking(models, metric){
   if (!models.length) return "";
   var cost = metric === "cost";
   var key = cost ? "cost" : "input";
-  var top = models.slice().sort(function(a,b){ return (Number(b[key])||0) - (Number(a[key])||0); }).slice(0, 8);
+  var top = models.slice().sort(function(a,b){
+    return Number(a[key] == null) - Number(b[key] == null) || (Number(b[key])||0) - (Number(a[key])||0);
+  }).slice(0, 8);
   var max = Math.max.apply(null, top.map(function(m){return Number(m[key])||0;}));
   var head = '<div class="rank header"><span>模型</span><span></span><span>请求 · ' + (cost ? "参考金额" : "输入") + '</span><span>平均耗时</span><span>平均首字</span></div>';
   return '<div class="scroll"><div class="usage-ranking">' + head + top.map(function(m){
     var v = Number(m[key])||0;
     var w = (max > 0 && v > 0) ? Math.max(2, Math.round(v/max*100)) : 0;
     var val = cost ? (m.cost == null ? "未配价目" : money(m.cost)) : short(m.input);
-    var name = m.provider + "|" + (m.label || m.modelId);
+    var name = (m.provider || "?") + "|" + (m.label || m.modelId || "?");
     return '<div class="rank"><span class="rank-name" title="'+esc(name)+'">'+esc(name)+'</span>'+
       '<div class="rank-track"><div class="rank-fill" style="width:'+w+'%"></div></div>'+
       '<span class="rank-value">'+esc(n(m.rounds)+' 次 · '+val)+'</span>'+
@@ -369,7 +376,7 @@ function diagnostics(s){
     ];
   });
   return '<div class="panel"><h2>缓存与思考</h2>'+
-    '<p>缓存省下的钱 <b>'+esc(money(s.saved))+'</b> · 思考 token <b>'+esc(reasoning)+'</b>（'+
+    '<p>'+savingLabel(s.saved)+'的钱 <b>'+esc(savingAmount(s.saved))+'</b> · 思考 token <b>'+esc(reasoning)+'</b>（'+
     esc(countLabel(s.reasoningN))+' · 占输出 '+esc(s.reasoningPct == null ? "—" : s.reasoningPct.toFixed(1)+"%")+'） · 思考估算 <b>'+esc(money(s.reasoningCost))+'</b></p>'+
     '<p class="sub">金额只汇总有对应单价的部分。思考费用已包含在输出费用中。</p>'+
     '<h2>失败 / 截断</h2><p>错误事件 <b>'+esc(n(s.errorEvents))+'</b> 次 · 输出截断 <b>'+
@@ -420,7 +427,8 @@ function load(days){
       })
       .then(function(j){
         if (timer) clearTimeout(timer);
-        ready[key] = true;
+        if (j && j.ok && !j.summary) j = { ok:false, error:"缺少统计结果" };
+        ready[key] = !!(j && j.ok);
         if (!j || !j.ok) delete cache[key];   // 失败不缓存，下次 render 会重试
         return j;
       });
@@ -512,29 +520,25 @@ function render(){
     bind();
   });
 }
-function markOn(nodes, active){
-  [].forEach.call(nodes, function(b){
-    b.className = (b === active) ? "on" : "";
-  });
-}
+// 按钮高亮与内容由同一次 render 一起替换，等待时保留当前画面。
 function bind(){
   [].forEach.call(box.querySelectorAll("[data-metric]"), function(b){
     b.onclick = function(){ state.metric = b.getAttribute("data-metric"); render(); };
   });
   [].forEach.call(box.querySelectorAll("[data-carddays]"), function(b){
-    b.onclick = function(){ state.cardDays = pickDays(b.getAttribute("data-carddays"), 7); syncUrl(); markOn(box.querySelectorAll("[data-carddays]"), b); render(); };
+    b.onclick = function(){ state.cardDays = pickDays(b.getAttribute("data-carddays"), 7); syncUrl(); render(); };
   });
   [].forEach.call(box.querySelectorAll("[data-hourday]"), function(b){
-    b.onclick = function(){ state.hourDay = b.getAttribute("data-hourday") === "y" ? "y" : "1"; syncUrl(); markOn(box.querySelectorAll("[data-hourday]"), b); render(); };
+    b.onclick = function(){ state.hourDay = b.getAttribute("data-hourday") === "y" ? "y" : "1"; syncUrl(); render(); };
   });
   [].forEach.call(box.querySelectorAll("[data-chartdays]"), function(b){
-    b.onclick = function(){ state.chartDays = Number(b.getAttribute("data-chartdays")); syncUrl(); markOn(box.querySelectorAll("[data-chartdays]"), b); render(); };
+    b.onclick = function(){ state.chartDays = Number(b.getAttribute("data-chartdays")); syncUrl(); render(); };
   });
   [].forEach.call(box.querySelectorAll("[data-rankmetric]"), function(b){
-    b.onclick = function(){ state.rankMetric = b.getAttribute("data-rankmetric"); syncUrl(); markOn(box.querySelectorAll("[data-rankmetric]"), b); render(); };
+    b.onclick = function(){ state.rankMetric = b.getAttribute("data-rankmetric"); syncUrl(); render(); };
   });
   [].forEach.call(box.querySelectorAll("[data-rankdays]"), function(b){
-    b.onclick = function(){ state.rankDays = pickDays(b.getAttribute("data-rankdays"), 7); syncUrl(); markOn(box.querySelectorAll("[data-rankdays]"), b); render(); };
+    b.onclick = function(){ state.rankDays = pickDays(b.getAttribute("data-rankdays"), 7); syncUrl(); render(); };
   });
 }
 render();
