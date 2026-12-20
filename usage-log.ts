@@ -173,9 +173,14 @@ function aggregate(rows: Bucket[], prices: Config["price"]) {
 type Metrics = ReturnType<typeof aggregate>;
 export type DayRow = ModelUsage & Metrics;
 
+type SessionRow = {
+  session: string; sessionName: string | null;
+  executions: number; requests: number; input: number; output: number; cached: number; cost: number | null;
+};
+
 async function readExecution(
-  file: string, price: Config["price"], clock: ReturnType<typeof clockFor>, wanted: Set<string>, since24: number,
-  hourly: Map<string, { day: string; hour: number; row: ModelUsage }>,
+  file: string, price: Config["price"], clock: ReturnType<typeof clockFor>, wanted: Set<string>,
+  hourDays: Set<string>, hourly: Map<string, { day: string; hour: number; row: ModelUsage }>,
 ) {
   const text = await readFile(file, "utf8");
   const rows = new Map<string, Bucket>();
@@ -194,33 +199,42 @@ async function readExecution(
       model = String(row.data?.model ?? model);
     }
     const day = clock.dayOf(at);
-    if (!wanted.has(day)) continue;
-    inWindow = true;
-    if (row.kind === "error") errorEvents++;
+    const inRange = wanted.has(day);
+    const inHour = hourDays.has(day);
+    if (!inRange && !inHour) continue;
+    if (inRange) {
+      inWindow = true;
+      if (row.kind === "error") errorEvents++;
+    }
     if (row.kind !== "model_result") continue;
-    requests++;
-    const key = JSON.stringify([day, provider, modelId, model]);
-    let bucket = rows.get(key);
-    if (!bucket) {
-      bucket = { day, provider, modelId, model, ...emptyUsage(), ...samples() };
-      rows.set(key, bucket);
-    }
     const { usage, performance, finish_reason } = row.data ?? {};
-    if (finish_reason === "length") bucket.truncated++;
-    if (measured(performance?.total_ms)) bucket.totalMs.push(performance.total_ms);
-    if (measured(performance?.first_text_ms)) bucket.firstTextMs.push(performance.first_text_ms);
-    if (!usage) continue; // 保留旧 rounds 口径，仅统计有 usage 的请求。
-    const reasoning = usage.completion_tokens_details?.reasoning_tokens;
-    if (measured(reasoning) && measured(usage.completion_tokens)) {
-      bucket.reasoningN++;
-      bucket.reasoning += Math.min(reasoning, usage.completion_tokens);
-    }
-    const delta = {
+    const delta = usage ? {
       rounds: 1, input: Number(usage.prompt_tokens) || 0, output: Number(usage.completion_tokens) || 0,
       cached: Number(usage.prompt_tokens_details?.cached_tokens) || 0, cost: null,
-    };
-    addUsage(bucket, delta);
-    if (at >= since24) {
+    } : null;
+    if (inRange) {
+      requests++;
+      const key = JSON.stringify([day, provider, modelId, model]);
+      let bucket = rows.get(key);
+      if (!bucket) {
+        bucket = { day, provider, modelId, model, ...emptyUsage(), ...samples() };
+        rows.set(key, bucket);
+      }
+      if (finish_reason === "length") bucket.truncated++;
+      if (measured(performance?.total_ms)) bucket.totalMs.push(performance.total_ms);
+      if (measured(performance?.first_text_ms)) bucket.firstTextMs.push(performance.first_text_ms);
+      // 保留旧 rounds 口径，仅统计有 usage 的请求。
+      if (usage && delta) {
+        const reasoning = usage.completion_tokens_details?.reasoning_tokens;
+        if (measured(reasoning) && measured(usage.completion_tokens)) {
+          bucket.reasoningN++;
+          bucket.reasoning += Math.min(reasoning, usage.completion_tokens);
+        }
+        addUsage(bucket, delta);
+      }
+    }
+    // 钟点图固定看「今天 / 昨天」两天，与本次统计范围（wanted）无关。
+    if (inHour && delta) {
       const hour = clock.hourOf(at);
       const hourKey = JSON.stringify([day, hour, provider, modelId]);
       let slot = hourly.get(hourKey);
@@ -311,6 +325,8 @@ export type Summary = Metrics & {
   skipped: number;
   executionsTotal: number;
   topExecutions: Execution[];
+  /** 按会话汇总（所选范围），按参考金额降序，最多 10 个。 */
+  topSessions: SessionRow[];
   errorEvents: number;
   byProvider: Array<Totals & { provider: string }>;
   byDay: Array<Metrics & { day: string; parts: HourPart[] }>;
@@ -318,12 +334,10 @@ export type Summary = Metrics & {
   /** 跨天合并后的排行：同一个 provider|实际模型 只占一行，排名才有意义。 */
   byModelTotal: Array<DayRow & { days: number; label: string }>;
   byHour: Array<{ hour: number; rounds: number; input: number; output: number }>;
-  /** 过去 24 小时：从 now-23h 到 now，按时间升序，固定 24 格。label 带日期以便跨日区分。 */
-  byHour24: Array<{
-    hour: number; day: string; label: string; rounds: number; input: number; output: number; cost: number | null;
-    /** 这一小时里每个模型各消耗多少，前端据此堆叠上色。 */
-    parts: Array<{ name: string; rounds: number; input: number; output: number; cost: number | null }>;
-  }>;
+  /** 今天 00:00–24:00，固定 24 格，按钟点升序。 */
+  byHour24: HourSlot[];
+  /** 昨天 00:00–24:00，结构同 byHour24。 */
+  byHour24Prev: HourSlot[];
 };
 
 function groupRows(rows: Bucket[], keyOf: (row: Bucket) => string) {
@@ -348,12 +362,14 @@ function executionOrder(a: Execution, b: Execution) {
   return (b.cost ?? 0) - (a.cost ?? 0) || b.input - a.input;
 }
 
-export async function summarize(cfg: Config, days: number, now = Date.now(), scopeSession?: string): Promise<Summary> {
+export async function summarize(cfg: Config, days: number, now = Date.now(), scopeSession?: string, offset = 0): Promise<Summary> {
   if (!cfg.logDir) throw new Error("还没配日志目录：在插件页填「执行日志目录」（<宿主目录>\\logs\\executions）再试。");
   const clock = clockFor(cfg.timezone);
+  // offset=1 表示「昨天那一段」：整段窗口往回收一天（days=1 + offset=1 就是只看昨天）。
+  const anchor = now - offset * DAY_MS;
   const wanted = new Set<string>();
-  for (let i = 0; i < days; i++) wanted.add(clock.dayOf(now - i * DAY_MS));
-  const since = clock.dayOf(now - Math.max(0, days) * DAY_MS).replace(/-/g, "");
+  for (let i = 0; i < days; i++) wanted.add(clock.dayOf(anchor - i * DAY_MS));
+  const since = clock.dayOf(anchor - Math.max(0, days) * DAY_MS).replace(/-/g, "");
   // 范围：给了 scopeSession 就只统计那条会话的执行目录——普通调用不得看全局。
   const allFiles = await jsonlFiles(cfg.logDir, since);
   const files = scopeSession
@@ -361,12 +377,15 @@ export async function summarize(cfg: Config, days: number, now = Date.now(), sco
     : allFiles;
   const buckets = new Map<string, Bucket>();
   const hourly = new Map<string, { day: string; hour: number; row: ModelUsage }>();
-  const since24 = now - DAY_MS;
+  const today = clock.dayOf(now);
+  const yesterday = clock.dayOf(now - DAY_MS);
+  const hourDays = new Set([today, yesterday]);
   const topExecutions: Execution[] = [];
+  const sessionMap = new Map<string, SessionRow>();
   let skipped = 0, executionsTotal = 0, errorEvents = 0;
   for (const file of files) {
     let result;
-    try { result = await readExecution(file, cfg.price, clock, wanted, since24, hourly); }
+    try { result = await readExecution(file, cfg.price, clock, wanted, hourDays, hourly); }
     catch { skipped++; continue; }
     if (!result.execution) continue;
     executionsTotal++;
@@ -374,6 +393,18 @@ export async function summarize(cfg: Config, days: number, now = Date.now(), sco
     topExecutions.push(result.execution);
     topExecutions.sort(executionOrder);
     if (topExecutions.length > 10) topExecutions.pop();
+    const ex = result.execution;
+    let sess = sessionMap.get(ex.session);
+    if (!sess) {
+      sess = { session: ex.session, sessionName: null, executions: 0, requests: 0, input: 0, output: 0, cached: 0, cost: null };
+      sessionMap.set(ex.session, sess);
+    }
+    sess.executions += 1;
+    sess.requests += ex.requests;
+    sess.input += ex.input;
+    sess.output += ex.output;
+    sess.cached += ex.cached;
+    if (ex.cost !== null) sess.cost = (sess.cost ?? 0) + ex.cost;
     for (const [key, row] of result.rows) {
       const prev = buckets.get(key);
       if (!prev) { buckets.set(key, row); continue; }
@@ -385,10 +416,16 @@ export async function summarize(cfg: Config, days: number, now = Date.now(), sco
       for (const ms of row.firstTextMs) prev.firstTextMs.push(ms);
     }
   }
-  // 执行榜里的会话换成改名后的名字；没有名字的留 null。
-  if (topExecutions.length) {
+  // 执行榜 / 会话榜里的会话换成改名后的名字；没有名字的留 null。
+  const topSessions = [...sessionMap.values()].sort((a, b) => {
+    if (a.cost === null && b.cost !== null) return 1;
+    if (a.cost !== null && b.cost === null) return -1;
+    return (b.cost ?? 0) - (a.cost ?? 0) || b.input - a.input;
+  }).slice(0, 10);
+  if (topExecutions.length || topSessions.length) {
     const names = await sessionNames(cfg.logDir);
     for (const execution of topExecutions) execution.sessionName = names.get(execution.session) ?? null;
+    for (const row of topSessions) row.sessionName = names.get(row.session) ?? null;
   }
   const rows = [...buckets.values()];
   // 日汇总仍按整行限制缓存量并计价，执行榜则按文件独立结算。
@@ -418,10 +455,11 @@ export async function summarize(cfg: Config, days: number, now = Date.now(), sco
   const ordered = [...wanted].sort();
   return {
     from: ordered[0] ?? "", to: ordered[ordered.length - 1] ?? "", days,
-    files: files.length - skipped, skipped, executionsTotal, topExecutions, errorEvents,
+    files: files.length - skipped, skipped, executionsTotal, topExecutions, topSessions, errorEvents,
     ...aggregate(rows, cfg.price), byDay, byModel, byModelTotal, byProvider,
     byHour: [],
-    byHour24: mergeHours(hourly, cfg.price, clock.dayOf(now)),
+    byHour24: mergeHours(hourly, cfg.price, today),
+    byHour24Prev: mergeHours(hourly, cfg.price, yesterday),
   };
 }
 
@@ -549,7 +587,8 @@ function registerPage(ctx: Context, disposers: Array<() => void>) {
     const days = Math.min(60, Math.max(1, Number(url.searchParams.get("days")) || 7));
     const cfg = await loadConfig(ctx);
     let payload: any;
-    try { payload = { ok: true, summary: await summarize(cfg, days) }; }
+    const offset = url.searchParams.get("offset") === "1" ? 1 : 0;
+    try { payload = { ok: true, summary: await summarize(cfg, days, Date.now(), undefined, offset) }; }
     catch (e: any) { payload = { ok: false, error: String(e?.message ?? e) }; }
     res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
     res.end(JSON.stringify(payload));

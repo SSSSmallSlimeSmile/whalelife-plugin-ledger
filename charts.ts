@@ -249,7 +249,7 @@ function modelColor(name){
   for (var i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) >>> 0;
   return PALETTE[h % PALETTE.length];
 }
-function hour24Chart(hours, metric){
+function hour24Chart(hours, metric, emptyText){
   var isCost = metric === "cost";
   function val(d){ return isCost ? (d.cost == null ? 0 : Number(d.cost)) : (Number(d.input)||0); }
   function fmt(v){ return isCost ? money(v) : short(v); }
@@ -258,9 +258,9 @@ function hour24Chart(hours, metric){
   var slots = (hours || []).map(function(h){
     return h && h.label ? h : Object.assign({}, h, { label: String(h.hour).padStart(2, "0") + ":00" });
   });
-  if (!slots.length) return '<p class="sub">今天还没有记录。</p>';
+  if (!slots.length) return '<p class="sub">'+(emptyText||"今天还没有记录。")+'</p>';
   var raw = Math.max.apply(null, slots.map(val).concat([0]));
-  if (!raw) return '<p class="sub">今天还没有记录。</p>';
+  if (!raw) return '<p class="sub">'+(emptyText||"今天还没有记录。")+'</p>';
   var step = nice(raw/4), top = step*4;
   var ticks = [4,3,2,1,0].map(function(i){return tick(step*i);});
   var grid = [4,3,2,1].map(function(i){return '<i style="bottom:'+i*25+'%"></i>';}).join("");
@@ -354,12 +354,28 @@ function diagnostics(s){
   var providers = (s.byProvider||[]).map(function(p){
     return [p.provider, n(p.rounds), n(p.input), n(p.output), n(p.cached), money(p.cost)];
   });
+  var sessions = (s.topSessions||[]).map(function(r){
+    var id = String(r.session || "");
+    var name = r.sessionName || "";
+    var who = name
+      ? '<span class="sess-name">'+esc(name)+'</span><br><span class="sess-id">'+esc(id)+'</span>'
+      : '<span class="sess-name">'+esc(id)+'</span>';
+    return [
+      { html: who },
+      n(r.executions),
+      n(r.requests),
+      { html: '<span title="'+esc(n(r.input))+'">'+esc(short(r.input))+'</span>' },
+      money(r.cost)
+    ];
+  });
   return '<div class="panel"><h2>缓存与思考</h2>'+
     '<p>缓存省下的钱 <b>'+esc(money(s.saved))+'</b> · 思考 token <b>'+esc(reasoning)+'</b>（'+
     esc(countLabel(s.reasoningN))+' · 占输出 '+esc(s.reasoningPct == null ? "—" : s.reasoningPct.toFixed(1)+"%")+'） · 思考估算 <b>'+esc(money(s.reasoningCost))+'</b></p>'+
     '<p class="sub">金额只汇总有对应单价的部分。思考费用已包含在输出费用中。</p>'+
     '<h2>失败 / 截断</h2><p>错误事件 <b>'+esc(n(s.errorEvents))+'</b> 次 · 输出截断 <b>'+
     esc(n(s.truncated))+'</b> 次。error 事件数不等于 LLM 请求失败数。</p></div>'+
+    '<div class="panel"><div class="panel-head"><h2>最贵的会话</h2></div><p class="sub">按会话汇总所选范围的参考金额，降序最多 10 个。会话一栏显示改名后的名字，下一行灰字是会话 id。</p>'+
+    table(["会话","执行","请求","输入","参考金额"],sessions,"exec-table")+'</div>'+
     '<div class="panel"><div class="panel-head"><h2>最贵的执行</h2><span class="badge">共 '+
     esc(n(s.executionsTotal))+' 次</span></div><p class="sub">按已知金额降序，未定价的执行按输入量排在后面，最多显示 10 次。会话一栏显示改名后的名字，下一行灰字是会话 id；开始时间按本机时区。</p>'+
     table(["会话","开始时间","请求","输入","参考金额"],executions,"exec-table")+'</div>'+
@@ -368,9 +384,10 @@ function diagnostics(s){
 }
 var PALETTE = ["#5b7cfa","#8f88e8","#4fb3a3","#e0a04a","#d4727c","#6aa6d8","#9c8f5e","#7d7f8c"];
 function pickDays(v, fallback, allowed){
-  var n2 = Number(v);
-  var ok = allowed || [1, 7, 30];
-  return ok.indexOf(n2) >= 0 ? n2 : fallback;
+  var ok = allowed || [1, "y", 7, 30];
+  var s = String(v == null ? "" : v);
+  for (var i = 0; i < ok.length; i++) if (String(ok[i]) === s) return ok[i];
+  return fallback;
 }
 var query = {};
 try { new URLSearchParams(location.search).forEach(function(v, k){ query[k] = v; }); } catch(e) {}
@@ -379,11 +396,12 @@ var state = {
   cardDays: pickDays(query.cd, 7),
   chartDays: pickDays(query.ch, 7, [7, 30]),
   rankDays: pickDays(query.rd, 7),
+  hourDay: query.hd === "y" ? "y" : "1",
   rankMetric: query.rm === "cost" ? "cost" : "input"
 };
 function syncUrl(){
   try {
-    history.replaceState(null, "", "?cd=" + state.cardDays + "&ch=" + state.chartDays + "&rd=" + state.rankDays + "&rm=" + state.rankMetric);
+    history.replaceState(null, "", "?cd=" + state.cardDays + "&ch=" + state.chartDays + "&rd=" + state.rankDays + "&hd=" + state.hourDay + "&rm=" + state.rankMetric);
   } catch(e) { /* iframe 或 file 下可能不让改地址，无所谓 */ }
 }
 var cache = {}, ready = {}, renderSeq = 0;
@@ -393,7 +411,8 @@ function load(days){
     ready[key] = false;
     var ctl = window.AbortController ? new AbortController() : null;
     var timer = ctl ? setTimeout(function(){ ctl.abort(); }, 60000) : null;
-    cache[key] = fetch("/plugins/ledger/days?days=" + encodeURIComponent(key), {cache:"no-store", signal: ctl ? ctl.signal : undefined})
+    var q = key === "y" ? "days=1&offset=1" : "days=" + encodeURIComponent(key);
+    cache[key] = fetch("/plugins/ledger/days?" + q, {cache:"no-store", signal: ctl ? ctl.signal : undefined})
       .then(function(r){ return r.json(); })
       .catch(function(e){
         var msg = (e && e.name === "AbortError") ? "超过 60 秒没回来" : String(e);
@@ -408,7 +427,7 @@ function load(days){
   }
   return cache[key];
 }
-var RANGE_NAME = { 1:"今日", 7:"近7日", 30:"近30日" };
+var RANGE_NAME = { 1:"今日", y:"昨日", 7:"近7日", 30:"近30日" };
 function busyText(list){
   var uniq = [];
   list.forEach(function(d){ if (uniq.indexOf(d) < 0) uniq.push(d); });
@@ -433,7 +452,7 @@ function metricTabs(cur){
 }
 function rangeTabs(kind, cur, opts){
   return '<span class="metric-tabs">' + opts.map(function(o){
-    var on = Number(cur) === Number(o[0]) ? "on" : "";
+    var on = String(cur) === String(o[0]) ? "on" : "";
     return '<button data-' + kind + '="' + o[0] + '" class="' + on + '">' + o[1] + '</button>';
   }).join("") + '</span>';
 }
@@ -462,7 +481,7 @@ function render(){
       clearBusy();
       box.innerHTML =
         '<div class="toolbar"><span class="toolbar-label">统计范围</span>' +
-        rangeTabs("carddays", state.cardDays, [[1,"今日"],[7,"近7日"],[30,"近30日"]]) +
+        rangeTabs("carddays", state.cardDays, [["y","昨日"],[1,"今日"],[7,"近7日"],[30,"近30日"]]) +
         '<span class="toolbar-hint">卡片跟着它变；下面两张图各有自己的切换</span></div>' +
         '<p class="sub">读不到数据：' + esc((cd && cd.error) || "未知错误") + '（点上面的范围可以重试）</p>';
       bind();
@@ -471,12 +490,14 @@ function render(){
     clearBusy();
     box.innerHTML =
       '<div class="toolbar"><span class="toolbar-label">统计范围</span>' +
-      rangeTabs("carddays", state.cardDays, [[1,"今日"],[7,"近7日"],[30,"近30日"]]) +
+      rangeTabs("carddays", state.cardDays, [["y","昨日"],[1,"今日"],[7,"近7日"],[30,"近30日"]]) +
       '<span class="toolbar-hint">卡片跟着它变；下面两张图各有自己的切换</span></div>' +
       cards(cd.summary) +
-      '<div class="panel"><div class="panel-head"><h2>今日 00:00–24:00</h2>' + metricTabs(metric) +
-      '<span class="badge">按钟点 · 分模型</span></div>' + hour24Chart(cd.summary.byHour24 || [], metric) +
-      '<p class="sub">今天的 0 点到 24 点，每小时一格（还没到的小时留空）；一根柱子里按模型分段堆叠。</p></div>' +
+      '<div class="panel"><div class="panel-head"><h2>' + (state.hourDay === "y" ? "昨日" : "今日") + ' 00:00–24:00</h2>' +
+      rangeTabs("hourday", state.hourDay, [["1","今日"],["y","昨日"]]) + metricTabs(metric) +
+      '<span class="badge">按钟点 · 分模型</span></div>' +
+      hour24Chart((state.hourDay === "y" ? cd.summary.byHour24Prev : cd.summary.byHour24) || [], metric, state.hourDay === "y" ? "昨天还没有记录。" : "今天还没有记录。") +
+      '<p class="sub">' + (state.hourDay === "y" ? "昨天的 0 点到 24 点，整天完整。" : "今天的 0 点到 24 点，还没到的小时留空。") + '每小时一格；一根柱子里按模型分段堆叠。</p></div>' +
       '<div class="panel"><div class="panel-head"><h2>每日' + (isCost ? "参考金额" : "输入 token") + '</h2>' +
       rangeTabs("chartdays", state.chartDays, [[7,"近7日"],[30,"近30日"]]) +
       '<span class="badge">按天 · 分模型</span></div>' + ((ch && ch.ok) ? dayChart((ch.summary && ch.summary.byDay) || [], metric) : failNote("chart", ch)) +
@@ -484,7 +505,7 @@ function render(){
         ? "按价目表重算的参考值，不是账单；没配价目的模型不计。"
         : "输入是每轮重发的上下文，钱基本花在这里。") + '</p></div>' +
       '<div class="panel"><div class="panel-head"><h2>模型排名</h2>' +
-      rangeTabs("rankdays", state.rankDays, [[1,"今日"],[7,"近7日"],[30,"近30日"]]) +
+      rangeTabs("rankdays", state.rankDays, [["y","昨日"],[1,"今日"],[7,"近7日"],[30,"近30日"]]) +
       rankMetricTabs(state.rankMetric) + '</div>' +
       ((rd && rd.ok) ? ranking(rd.summary.byModelTotal || rd.summary.byModel || [], state.rankMetric) : failNote("rank", rd)) + '</div>' +
       diagnostics(cd.summary);
@@ -501,7 +522,10 @@ function bind(){
     b.onclick = function(){ state.metric = b.getAttribute("data-metric"); render(); };
   });
   [].forEach.call(box.querySelectorAll("[data-carddays]"), function(b){
-    b.onclick = function(){ state.cardDays = Number(b.getAttribute("data-carddays")); syncUrl(); markOn(box.querySelectorAll("[data-carddays]"), b); render(); };
+    b.onclick = function(){ state.cardDays = pickDays(b.getAttribute("data-carddays"), 7); syncUrl(); markOn(box.querySelectorAll("[data-carddays]"), b); render(); };
+  });
+  [].forEach.call(box.querySelectorAll("[data-hourday]"), function(b){
+    b.onclick = function(){ state.hourDay = b.getAttribute("data-hourday") === "y" ? "y" : "1"; syncUrl(); markOn(box.querySelectorAll("[data-hourday]"), b); render(); };
   });
   [].forEach.call(box.querySelectorAll("[data-chartdays]"), function(b){
     b.onclick = function(){ state.chartDays = Number(b.getAttribute("data-chartdays")); syncUrl(); markOn(box.querySelectorAll("[data-chartdays]"), b); render(); };
@@ -510,7 +534,7 @@ function bind(){
     b.onclick = function(){ state.rankMetric = b.getAttribute("data-rankmetric"); syncUrl(); markOn(box.querySelectorAll("[data-rankmetric]"), b); render(); };
   });
   [].forEach.call(box.querySelectorAll("[data-rankdays]"), function(b){
-    b.onclick = function(){ state.rankDays = Number(b.getAttribute("data-rankdays")); syncUrl(); markOn(box.querySelectorAll("[data-rankdays]"), b); render(); };
+    b.onclick = function(){ state.rankDays = pickDays(b.getAttribute("data-rankdays"), 7); syncUrl(); markOn(box.querySelectorAll("[data-rankdays]"), b); render(); };
   });
 }
 render();

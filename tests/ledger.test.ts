@@ -238,3 +238,35 @@ test("render dashboard script with returned JSON, missing metrics and escaped la
     "n=4", "n=2", "&lt;x&gt;", "—"]) assert.ok(box.innerHTML.includes(label), label);
   assert.ok(!box.innerHTML.includes("<x>"));
 });
+
+test("yesterday offset (offset=1) and the yesterday hour chart", async t => {
+  const cfg = await fixture(t);
+  // 今天的汇总里也带昨天的钟点图（byHour24Prev），不受统计范围影响
+  const today = await summarize(cfg, 1, now, "a");
+  assert.equal(today.byHour24Prev.length, 24);
+  assert.equal(today.byHour24Prev[23].rounds, 1);
+  assert.equal(today.byHour24[10].rounds, 3);
+  // offset=1：窗口整体退一天 = 只看昨日
+  const y = await summarize(cfg, 1, now, "a", 1);
+  assert.equal(y.from, "2026-12-19");
+  assert.equal(y.to, "2026-12-19");
+  assert.equal(y.rounds, 1);
+  assert.equal(y.errorEvents, 2);
+  assert.equal(y.executionsTotal, 2);
+  assert.equal(y.byHour24Prev[23].rounds, 1);
+  assert.equal(y.byHour24[10].rounds, 3);
+  // 最贵的会话：按会话汇总，金额高的在前，输入合计与总输入一致
+  const all = await summarize(cfg, 1, now);
+  assert.equal(all.topSessions.length, 2);
+  assert.equal(all.topSessions[0].session, "b");
+  assert.equal(all.topSessions[0].requests, 2);
+  assert.equal(all.topSessions[1].session, "a");
+  assert.equal(all.topSessions.reduce((acc, r) => acc + r.input, 0), all.input);
+  // 接口层：days?days=1&offset=1 的 from/to 也跟着退，byHour24Prev 仍给
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const get = await handlers(cfg);
+  const body = JSON.parse((await get("days?days=1&offset=1")).body);
+  assert.equal(body.summary.from, "2026-12-19");
+  assert.equal(body.summary.to, "2026-12-19");
+  assert.equal(body.summary.byHour24Prev[23].rounds, 1);
+});
