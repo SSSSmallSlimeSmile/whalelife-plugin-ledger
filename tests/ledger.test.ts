@@ -64,7 +64,7 @@ test("scope, midnight context, legacy rows, missing first text, cost and counts"
     { provider: "p", rounds: 2, input: 300, output: 50, cached: 120, cost: 0.00068 },
   ]);
   assert.deepEqual(s.topExecutions[0], { file: "20261219-night.jsonl", session: "a", startedAt: old,
-    requests: 2, input: 300, output: 50, cached: 120, cost: 0.00068 });
+    requests: 2, input: 300, output: 50, cached: 120, cost: 0.00068, sessionName: null });
   for (const r of [s, s.byDay[0], s.byModel[1], s.byModelTotal[1]]) {
     assert.equal(r.totalMsN, 2);
     assert.equal(r.avgTotalMs, 200);
@@ -157,6 +157,21 @@ test("local midnight, capped cached tokens, missing samples and explicit zeros",
   assert.equal(unpriced.reasoningCost, null);
   assert.equal(unpriced.saved, null);
   assert.equal(unpriced.byProvider[0].cost, null);
+});
+
+test("session names from memory/index.json, blank or missing names and broken index", async t => {
+  const root = await temporaryDirectory(t);
+  const cfg: Config = { logDir: join(root, "logs", "executions"), timezone: "UTC", price: {} };
+  await log(cfg, "a", "20261220-named", [context, result(10, 1, 0)]);
+  await log(cfg, "b", "20261220-blank", [context, result(5, 1, 0)]);
+  await mkdir(join(root, "memory"), { recursive: true });
+  const index = join(root, "memory", "index.json");
+  await writeFile(index, JSON.stringify({ sessions: { a: { name: "勘 · Github 仓库" }, b: { name: "   " }, c: { name: "没执行" } } }));
+  const named = Object.fromEntries((await summarize(cfg, 1, now)).topExecutions.map(e => [e.session, e.sessionName]));
+  assert.deepEqual(named, { a: "勘 · Github 仓库", b: null });
+  await writeFile(index, "{broken");
+  const broken = await summarize(cfg, 1, now);
+  assert.ok(broken.topExecutions.every(e => e.sessionName === null));
 });
 
 async function handlers(cfg: Config) {

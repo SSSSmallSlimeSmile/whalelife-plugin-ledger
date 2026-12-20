@@ -89,7 +89,25 @@ async function jsonlFiles(dir: string, since: string) {
 type Totals = Pick<ModelUsage, "rounds" | "input" | "output" | "cached" | "cost">;
 type Execution = Omit<Totals, "rounds"> & {
   session: string; file: string; startedAt: string; requests: number;
+  /** 会话改名后的名字；memory/index.json 读不到或这条会话没改名时是 null，界面退回显示 id。 */
+  sessionName: string | null;
 };
+
+/** 会话改名存在 <宿主目录>/memory/index.json 的 sessions[id].name；只读，读不到就当没名字。 */
+async function sessionNames(logDir: string) {
+  const names = new Map<string, string>();
+  if (!logDir) return names;
+  try {
+    const raw = JSON.parse(await readFile(join(logDir, "..", "..", "memory", "index.json"), "utf8"));
+    const sessions = raw?.sessions;
+    if (!sessions || typeof sessions !== "object") return names;
+    for (const [id, meta] of Object.entries<any>(sessions)) {
+      const name = typeof meta?.name === "string" ? meta.name.trim() : "";
+      if (name) names.set(id, name);
+    }
+  } catch { /* 没这个文件或 JSON 坏了：界面用 id 就够 */ }
+  return names;
+}
 
 function emptyUsage(): Totals {
   return { rounds: 0, input: 0, output: 0, cached: 0, cost: null };
@@ -221,6 +239,7 @@ async function readExecution(
   const execution: Execution | null = inWindow ? {
     session: basename(dirname(file)), file: basename(file), startedAt, requests,
     input: total.input, output: total.output, cached: total.cached, cost: total.cost,
+    sessionName: null,
   } : null;
   return { rows, execution, errorEvents };
 }
@@ -365,6 +384,11 @@ export async function summarize(cfg: Config, days: number, now = Date.now(), sco
       for (const ms of row.totalMs) prev.totalMs.push(ms);
       for (const ms of row.firstTextMs) prev.firstTextMs.push(ms);
     }
+  }
+  // 执行榜里的会话换成改名后的名字；没有名字的留 null。
+  if (topExecutions.length) {
+    const names = await sessionNames(cfg.logDir);
+    for (const execution of topExecutions) execution.sessionName = names.get(execution.session) ?? null;
   }
   const rows = [...buckets.values()];
   // 日汇总仍按整行限制缓存量并计价，执行榜则按文件独立结算。

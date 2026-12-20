@@ -61,6 +61,10 @@ table{border-collapse:collapse;width:100%;font-size:12.5px;font-variant-numeric:
 th,td{text-align:right;white-space:nowrap;padding:8px 10px;border-bottom:1px solid var(--line)}
 th{font-weight:500;opacity:.75}
 th:first-child,td:first-child{text-align:left;padding-left:0}
+td{vertical-align:top}
+.exec-table td:first-child,.exec-table th:first-child{width:100%}
+.sess-name{font-weight:500}
+.sess-id{font-size:11px;opacity:.5;font-family:ui-monospace,Consolas,monospace}
 .usage-ranking{display:flex;flex-direction:column;gap:9px;min-width:680px}
 .rank{display:grid;grid-template-columns:minmax(120px,240px) 1fr 140px repeat(2,145px);gap:10px;align-items:center;font-size:12.5px}
 .rank span:nth-last-child(-n+3){text-align:right}
@@ -312,18 +316,40 @@ function ranking(models, metric){
       '<span>'+esc(average(m.avgFirstTextMs,m.firstTextMsN))+'</span></div>';
   }).join("") + "</div></div>";
 }
-function table(headers, rows){
+function table(headers, rows, cls){
   if (!rows.length) return '<p class="sub">所选日期没有记录。</p>';
-  return '<div class="scroll"><table><thead><tr>'+headers.map(function(h){
+  return '<div class="scroll"><table'+(cls ? ' class="'+cls+'"' : '')+'><thead><tr>'+headers.map(function(h){
     return '<th>'+esc(h)+'</th>';
   }).join("")+'</tr></thead><tbody>'+rows.map(function(row){
-    return '<tr>'+row.map(function(cell){return '<td>'+esc(cell)+'</td>';}).join("")+'</tr>';
+    return '<tr>'+row.map(function(cell){
+      // 需要自己拼 HTML 的单元格传 {html:"..."}（调用方负责转义）。
+      if (cell && typeof cell === "object" && typeof cell.html === "string") return '<td>'+cell.html+'</td>';
+      return '<td>'+esc(cell)+'</td>';
+    }).join("")+'</tr>';
   }).join("")+'</tbody></table></div>';
+}
+function fmtTime(iso){
+  var d = new Date(iso);
+  if (isNaN(d.getTime())) return String(iso || "—");
+  function p(v){ return (v < 10 ? "0" : "") + v; }
+  return d.getFullYear()+"-"+p(d.getMonth()+1)+"-"+p(d.getDate())+" "+
+    p(d.getHours())+":"+p(d.getMinutes())+":"+p(d.getSeconds());
 }
 function diagnostics(s){
   var reasoning = s.reasoningN ? n(s.reasoning) : "—";
   var executions = (s.topExecutions||[]).map(function(e){
-    return [e.session, e.startedAt, n(e.requests), n(e.input), money(e.cost)];
+    var id = String(e.session || "");
+    var name = e.sessionName || "";
+    var who = name
+      ? '<span class="sess-name">'+esc(name)+'</span><br><span class="sess-id">'+esc(id)+'</span>'
+      : '<span class="sess-name">'+esc(id)+'</span>';
+    return [
+      { html: who },
+      { html: '<span title="'+esc(e.startedAt)+'">'+esc(fmtTime(e.startedAt))+'</span>' },
+      n(e.requests),
+      { html: '<span title="'+esc(n(e.input))+'">'+esc(short(e.input))+'</span>' },
+      money(e.cost)
+    ];
   });
   var providers = (s.byProvider||[]).map(function(p){
     return [p.provider, n(p.rounds), n(p.input), n(p.output), n(p.cached), money(p.cost)];
@@ -335,8 +361,8 @@ function diagnostics(s){
     '<h2>失败 / 截断</h2><p>错误事件 <b>'+esc(n(s.errorEvents))+'</b> 次 · 输出截断 <b>'+
     esc(n(s.truncated))+'</b> 次。error 事件数不等于 LLM 请求失败数。</p></div>'+
     '<div class="panel"><div class="panel-head"><h2>最贵的执行</h2><span class="badge">共 '+
-    esc(n(s.executionsTotal))+' 次</span></div><p class="sub">按已知金额降序，未定价的执行按输入量排在后面，最多显示 10 次。</p>'+
-    table(["会话","开始时间","请求","输入","参考金额"],executions)+'</div>'+
+    esc(n(s.executionsTotal))+' 次</span></div><p class="sub">按已知金额降序，未定价的执行按输入量排在后面，最多显示 10 次。会话一栏显示改名后的名字，下一行灰字是会话 id；开始时间按本机时区。</p>'+
+    table(["会话","开始时间","请求","输入","参考金额"],executions,"exec-table")+'</div>'+
     '<div class="panel"><div class="panel-head"><h2>按 provider 汇总</h2></div>'+
     table(["提供商","请求","输入","输出","缓存命中","参考金额"],providers)+'</div>';
 }

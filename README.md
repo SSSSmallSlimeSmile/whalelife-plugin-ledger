@@ -40,7 +40,7 @@ git clone https://github.com/SSSSmallSlimeSmile/whalelife-plugin-ledger plugins/
 - `/plugins/ledger/`：24 小时图（按模型分段）、每日柱、模型排名、诊断（缓存省下、思考占比、失败/截断、最贵的执行、按 provider 汇总）、会话累计、价目表。卡片、柱图、排名三块各有自己的范围切换（今日 / 近 7 日 / 近 30 日），排名还能在「按 token」和「按金额」之间切。
 - `/plugins/ledger/detail`：1 / 7 / 30 天切换加明细表，带「下载 CSV」。
 
-### 日志诊断与导出（0.3.0）
+### 日志诊断与导出（0.3.0 起，0.3.1 补会话名）
 
 `GET /plugins/ledger/days?days=7` 与 `usage_daily` 的 `summary`、`byDay`、`byModel`、`byModelTotal` 都带以下指标：
 
@@ -48,7 +48,7 @@ git clone https://github.com/SSSSmallSlimeSmile/whalelife-plugin-ledger plugins/
 - `reasoning`：思考 token 之和（每次最多计到该次输出量）；`reasoningN` 上报次数；`reasoningPct` 占全部输出的百分比；`reasoningCost` 按输出价估算（已含在参考金额里）。
 - `saved`：缓存命中相对普通输入价省的钱。没填缓存价时按输入价算，为 0。
 - `truncated`：结束原因为 `length` 的请求数。顶层 `errorEvents` 是 error 事件数，不能当请求失败率。
-- `byProvider` 按输入量降序；`executionsTotal` 是窗口内的执行文件数；`topExecutions` 取前 10（先按已知金额降序，没定价的按输入量排后面）。
+- `byProvider` 按输入量降序；`executionsTotal` 是窗口内的执行文件数；`topExecutions` 取前 10（先按已知金额降序，没定价的按输入量排后面）。每条带 `sessionName`：从 `<宿主目录>/memory/index.json` 的 `sessions[id].name` 读改名后的名字，没有就是 `null`（读不到这个文件也不报错）。
 - `GET /plugins/ledger/export.csv?days=7`：带 UTF-8 BOM 的 CSV，默认 7 天，1–60 天，每天每个提供商/模型一行；缺的值留空。
 
 数据接口：`/plugins/ledger/data`（会话口径，含按小时）、`/plugins/ledger/log`（日志口径）。
