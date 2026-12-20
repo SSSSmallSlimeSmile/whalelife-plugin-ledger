@@ -277,7 +277,7 @@ const flush = () => new Promise<void>(resolve => setImmediate(resolve));
 async function dashboard(cfg: Config, fetch: (url: string) => Promise<unknown>) {
   const script = (await (await handlers(cfg))("")).body.split("<script>").at(-1)!.split("</script>")[0];
   const buttons = ["y", "1", "7", "30"].map(value => ({
-    className: value === "7" ? "on" : "", getAttribute: () => value, onclick() {},
+    className: value === "1" ? "on" : "", getAttribute: () => value, onclick() {},
   }));
   const yesterday = { getAttribute: () => "y", onclick() {} };
   const box = { innerHTML: "", parentNode: { insertBefore() {} },
@@ -302,12 +302,16 @@ test("pending selection, out-of-order responses, yesterday hours and retry", asy
     pending.delete(key);
     await flush();
   };
+  // 统计范围默认「今日」：初次就取 days=1；图表/排名仍取 days=7
+  assert.ok(pending.has("days=1") && pending.has("days=7"));
   await send("days=7", { ok: true, summary: data });
+  await send("days=1", { ok: true, summary: data });
+  assert.ok(box.innerHTML.includes('data-carddays="1" class="on"'));
   buttons[0].onclick();
-  assert.equal(buttons[2].className, "on", "keep old highlight while old data is visible");
+  assert.equal(buttons[1].className, "on", "keep old highlight while old data is visible");
   buttons[1].onclick();
   yesterday.onclick();
-  await send("days=1", { ok: true, summary: data });
+  await flush();
   assert.ok(box.innerHTML.includes('data-carddays="1" class="on"'));
   assert.ok(box.innerHTML.includes('data-hourday="y" class="on"'));
   assert.ok(box.innerHTML.includes("23:00 · 10"));

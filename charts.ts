@@ -104,7 +104,6 @@ a.more{font-size:12.5px;text-decoration:none;color:var(--accent)}
 .busy-note{font-size:12.5px;opacity:.75;margin:0 0 12px;padding:7px 11px;border:1px solid var(--line);border-radius:6px}
 </style>
 <body>
-<h1>账本</h1>
 <p class="sub">读执行日志统计真实用量，只读；不改宿主的任何文件。<br><b>金额是自填价目表重算的参考值，不是服务商官方价格，也不是账单</b>——价目表可在本页下方编辑或导入，由使用者自行维护；没配价目的模型显示「—」。
 <a class="more" href="/plugins/ledger/detail">看明细 →</a></p>
 <div id="chart">
@@ -400,7 +399,7 @@ var query = {};
 try { new URLSearchParams(location.search).forEach(function(v, k){ query[k] = v; }); } catch(e) {}
 var state = {
   metric: "input",
-  cardDays: pickDays(query.cd, 7),
+  cardDays: 1,
   chartDays: pickDays(query.ch, 7, [7, 30]),
   rankDays: pickDays(query.rd, 7),
   hourDay: query.hd === "y" ? "y" : "1",
@@ -408,7 +407,7 @@ var state = {
 };
 function syncUrl(){
   try {
-    history.replaceState(null, "", "?cd=" + state.cardDays + "&ch=" + state.chartDays + "&rd=" + state.rankDays + "&hd=" + state.hourDay + "&rm=" + state.rankMetric);
+    history.replaceState(null, "", "ch=" + state.chartDays + "&rd=" + state.rankDays + "&hd=" + state.hourDay + "&rm=" + state.rankMetric);
   } catch(e) { /* iframe 或 file 下可能不让改地址，无所谓 */ }
 }
 var cache = {}, ready = {}, renderSeq = 0;

@@ -895,7 +895,7 @@ function renderBody(cfg: Config, days: number, summary: Summary | null, error: s
 // 原来整页要扫几千个执行文件，7 秒才响应；宿主把插件页放在 iframe 里，
 // 7 秒足够父页面重渲染几次、把这个 iframe 换掉，于是永远是白卡。
 function renderShell(days: number) {
-  return `${HEAD}<body><p class="sub" style="margin:0 0 6px"><a href="/plugins/ledger/" style="color:inherit">← 回图表</a></p><h1>账本 · 明细</h1>
+  return `${HEAD}<body><p class="sub" style="margin:0 0 6px"><a href="/plugins/ledger/" style="color:inherit">← 回图表</a></p><h1>明细</h1>
 <p class="sub">读执行日志统计真实用量，只读；不改宿主的任何文件。金额按你自己填的价目算，不是账单。</p>
 <div class="bar">${TABS(days)}<a href="/plugins/ledger/export.csv?days=${esc(days)}" download>下载 CSV</a></div>
 <div id="data"><p class="sub">正在统计…</p></div>
