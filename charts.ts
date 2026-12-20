@@ -494,7 +494,7 @@ function render(){
       '<span class="toolbar-hint">卡片跟着它变；下面两张图各有自己的切换</span></div>' +
       cards(cd.summary) +
       '<div class="panel"><div class="panel-head"><h2>' + (state.hourDay === "y" ? "昨日" : "今日") + ' 00:00–24:00</h2>' +
-      rangeTabs("hourday", state.hourDay, [["1","今日"],["y","昨日"]]) + metricTabs(metric) +
+      rangeTabs("hourday", state.hourDay, [["y","昨日"],["1","今日"]]) + metricTabs(metric) +
       '<span class="badge">按钟点 · 分模型</span></div>' +
       hour24Chart((state.hourDay === "y" ? cd.summary.byHour24Prev : cd.summary.byHour24) || [], metric, state.hourDay === "y" ? "昨天还没有记录。" : "今天还没有记录。") +
       '<p class="sub">' + (state.hourDay === "y" ? "昨天的 0 点到 24 点，整天完整。" : "今天的 0 点到 24 点，还没到的小时留空。") + '每小时一格；一根柱子里按模型分段堆叠。</p></div>' +
